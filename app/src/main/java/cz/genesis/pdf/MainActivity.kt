@@ -80,7 +80,8 @@ class MainActivity : Activity() {
     private lateinit var toolsBar:LinearLayout
     private val undo=mutableListOf<File>()
     private val redo=mutableListOf<File>()
-    private data class Entry(val text:String,val x:Float,val y:Float,val w:Float,val h:Float,val size:Float,val fontName:String)
+    private data class GlyphRef(val operator:Int,val piece:Int,val start:Int,val end:Int,val bytes:ByteArray,val advance:Float)
+    private data class Entry(val text:String,val x:Float,val y:Float,val w:Float,val h:Float,val size:Float,val fontName:String,val glyphs:List<GlyphRef> = emptyList(),val mapped:Boolean=false)
     private data class TextDraft(var rawX:Float,var rawY:Float,var x:Float,var y:Float,var size:Float=12f,var text:String="",var fontName:String="Roboto",var autoSize:Boolean=true,var snapX:Boolean=false,var snapY:Boolean=false,var lineY:Float?=null)
 
     private fun dp(v:Int)=(v*resources.displayMetrics.density).roundToInt()
@@ -317,10 +318,59 @@ class MainActivity : Activity() {
             val list=mutableListOf<Entry>()
             if(p.rotation%360==0){
                 val stripper=object:PDFTextStripper(){
+                    private var depth=0
+                    private var rootOrdinal=-1
+                    private var rootName=""
+                    private var piece=-1
+                    private var glyphIndex=0
+                    private var currentBytes:ByteArray?=null
+                    private var ranges=emptyList<Pair<Int,Int>>()
+                    private var currentRef:GlyphRef?=null
+                    private val sourceMap=java.util.IdentityHashMap<TextPosition,GlyphRef>()
+                    override fun processOperator(operator:Operator,operands:MutableList<COSBase>){
+                        if(depth==0){rootOrdinal++;rootName=operator.name;piece=-1}
+                        depth++
+                        try{super.processOperator(operator,operands)}finally{depth--}
+                    }
+                    override fun showText(string:ByteArray){
+                        val f=graphicsState.textState.font
+                        if(depth!=1||rootName !in listOf("Tj","TJ")||f==null||f.isVertical){
+                            super.showText(string);return
+                        }
+                        piece++;glyphIndex=0;currentBytes=string
+                        val chunks=mutableListOf<Pair<Int,Int>>()
+                        try{
+                            val input=ByteArrayInputStream(string)
+                            while(input.available()>0){val start=string.size-input.available();f.readCode(input);val end=string.size-input.available();if(end<=start)error("Neplatný znak");chunks.add(start to end)}
+                            ranges=chunks
+                            super.showText(string)
+                        }finally{currentBytes=null;ranges=emptyList();currentRef=null}
+                    }
+                    @Suppress("DEPRECATION")
+                    override fun showGlyph(matrix:com.tom_roush.pdfbox.util.Matrix,font:PDFont,code:Int,unicode:String?,displacement:com.tom_roush.pdfbox.util.Vector){
+                        val bytes=currentBytes;val bounds=ranges.getOrNull(glyphIndex++)
+                        val prior=currentRef
+                        currentRef=null
+                        if(bytes!=null&&bounds!=null&&depth==1&&!font.isVertical){
+                            val state=graphicsState.textState
+                            val spacing=state.characterSpacing+(if(bounds.second-bounds.first==1&&code==32)state.wordSpacing else 0f)
+                            val size=state.fontSize
+                            if(abs(size)>.0001f&&abs(displacement.y)<.001f){
+                                val advance=displacement.x*1000f+spacing*1000f/size
+                                if(advance.isFinite())currentRef=GlyphRef(rootOrdinal,piece,bounds.first,bounds.second,bytes.copyOfRange(bounds.first,bounds.second),advance)
+                            }
+                        }
+                        try{super.showGlyph(matrix,font,code,unicode,displacement)}finally{currentRef=prior}
+                    }
+                    override fun processTextPosition(text:TextPosition){
+                        currentRef?.let{sourceMap[text]=it}
+                        super.processTextPosition(text)
+                    }
                     override fun writeString(text:String,positions:MutableList<TextPosition>){
                         if(text.isBlank()||positions.isEmpty())return
                         val f=positions.first();val l=positions.last()
-                        list.add(Entry(text.trim(),f.xDirAdj,f.yDirAdj,(l.xDirAdj+l.widthDirAdj-f.xDirAdj).coerceAtLeast(1f),f.heightDir.coerceAtLeast(5f),f.fontSizeInPt,try{f.font.name?:"Roboto"}catch(_:Exception){"Roboto"}))
+                        val refs=positions.mapNotNull{sourceMap[it]}
+                        list.add(Entry(text.trim(),f.xDirAdj,f.yDirAdj,(l.xDirAdj+l.widthDirAdj-f.xDirAdj).coerceAtLeast(1f),f.heightDir.coerceAtLeast(5f),f.fontSizeInPt,try{f.font.name?:"Roboto"}catch(_:Exception){"Roboto"},refs,refs.size==positions.size))
                     }
                 };stripper.startPage=index+1;stripper.endPage=index+1;stripper.getText(pdf)
             };entries=list
@@ -599,6 +649,42 @@ class MainActivity : Activity() {
     private fun decode(font:PDFont,str:COSString):String?=try{
         val input=ByteArrayInputStream(str.bytes);val result=StringBuilder();while(input.available()>0){val code=font.readCode(input);result.append(font.toUnicode(code)?:error("Neznámé kódování"))};result.toString()
     }catch(_:Exception){null}
+    private fun removeOriginal(entry:Entry){
+        // Use the glyph-to-content mapping from the displayed page. Never guess based on matching text elsewhere.
+        if(!entry.mapped||entry.glyphs.isEmpty())error("Tento text je uvnitř obrázku, formuláře nebo nepodporované vrstvy.")
+        val pdf=doc!!;val p=pdf.getPage(page)
+        val parser=PDFStreamParser(p);parser.parse();val tokens=parser.tokens.toMutableList()
+        val byOperator=entry.glyphs.distinctBy{Triple(it.operator,it.piece,it.start)}.groupBy{it.operator}
+        var ordinal=-1;var applied=0
+        for(i in tokens.indices){
+            val op=tokens[i] as? Operator?:continue
+            ordinal++
+            val refs=byOperator[ordinal]?:continue
+            if(i<1||op.name !in listOf("Tj","TJ"))error("Změnil se zdrojový text. Vyberte jej znovu.")
+            val source=if(op.name=="Tj")COSArray().apply{add(tokens[i-1] as? COSString?:error("Neplatný text"))}
+                else tokens[i-1] as? COSArray?:error("Neplatné textové pole")
+            val result=COSArray();var pieceIndex=-1;var used=0
+            for(j in 0 until source.size()){
+                val item=source.getObject(j)
+                if(item !is COSString){result.add(item);continue}
+                pieceIndex++
+                val selected=refs.filter{it.piece==pieceIndex}.sortedBy{it.start}
+                if(selected.isEmpty()){result.add(item);continue}
+                val bytes=item.bytes;var cursor=0
+                for(g in selected){
+                    if(g.start<cursor||g.end<=g.start||g.end>bytes.size||!bytes.copyOfRange(g.start,g.end).contentEquals(g.bytes))error("Text se od výběru změnil.")
+                    if(g.start>cursor)result.add(COSString(bytes.copyOfRange(cursor,g.start)))
+                    // TJ adjustment advances the text matrix without emitting the removed glyph.
+                    result.add(COSFloat(-g.advance));cursor=g.end;used++
+                }
+                if(cursor<bytes.size)result.add(COSString(bytes.copyOfRange(cursor,bytes.size)))
+            }
+            if(used!=refs.size)error("Zvolený text se nepodařilo kompletně najít.")
+            tokens[i-1]=result;tokens[i]=Operator.getOperator("TJ");applied++
+        }
+        if(applied!=byOperator.size)error("Nebylo možné odstranit všechny vybrané části textu.")
+        val stream=PDStream(pdf);stream.createOutputStream(COSName.FLATE_DECODE).use{ContentStreamWriter(it).writeTokens(tokens)};p.setContents(stream)
+    }
     private fun replaceOriginal(entry:Entry,value:String){
         val pdf=doc!!;val p=pdf.getPage(page);val parser=PDFStreamParser(p);parser.parse();val tokens=parser.tokens.toMutableList()
         var font:PDFont?=null;val matches=mutableListOf<Triple<Int,COSString,PDFont>>()
@@ -621,7 +707,7 @@ class MainActivity : Activity() {
             textSelection=rect;panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
             panel.addView(label("Odstranit text?").apply{textSize=19f;setTypeface(null,Typeface.BOLD)})
             panel.addView(small(entry.text).apply{maxLines=3;setPadding(0,dp(6),0,dp(6))})
-            val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary("Odstranit"){editTransaction{replaceOriginal(entry,"")}});panel.addView(actions);canvasView.invalidate();return
+            val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary("Odstranit"){editTransaction{removeOriginal(entry)}});panel.addView(actions);canvasView.invalidate();return
         }
         textSheet("Upravit text",entry.text,rect,"Použít"){value->editTransaction{replaceOriginal(entry,value)}}
     }
