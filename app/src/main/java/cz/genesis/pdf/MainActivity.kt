@@ -127,6 +127,7 @@ class MainActivity : Activity() {
         brand.addView(documentTitle);bar.addView(brand,LinearLayout.LayoutParams(0,-2,1f))
         putIcon(bar,"folder","Otevřít PDF"){pick()}
         putIcon(bar,"save","Uložit PDF"){if(doc!=null)saveAs() else toast("Nejdříve otevřete PDF")}
+        putIcon(bar,"share","Sdílet PDF"){sharePdf()}
         putIcon(bar,"more","Další možnosti"){vMenu(bar.getChildAt(bar.childCount-1))}
         root.addView(bar)
         toolsBar=row().apply{background=shape(surface,17);setPadding(dp(5),dp(5),dp(5),dp(5))}
@@ -163,12 +164,13 @@ class MainActivity : Activity() {
     }
     private fun vMenu(anchor:View){
         PopupMenu(this,anchor).apply{
-            menu.add("Přizpůsobit stránce");menu.add("Otočit obrazovku");menu.add("Otevřít PDF");menu.add("Uložit jako")
+            menu.add("Přizpůsobit stránce");menu.add("Otočit obrazovku");menu.add("Otevřít PDF");menu.add("Uložit jako");menu.add("Sdílet PDF")
             setOnMenuItemClickListener{item->when(item.title.toString()){
                 "Přizpůsobit stránce"->{canvasView.resetZoom();canvasView.invalidate()}
                 "Otočit obrazovku"->rotateScreen()
                 "Otevřít PDF"->pick()
                 "Uložit jako"->if(doc!=null)saveAs()
+                "Sdílet PDF"->sharePdf()
             };true};show()
         }
     }
@@ -183,6 +185,7 @@ class MainActivity : Activity() {
             when(name){
                 "folder"->{path(2f,20f,2f,5f,9f,5f,12f,8f,22f,8f,22f,20f,2f,20f)}
                 "save"->{path(4f,3f,17f,3f,21f,7f,21f,21f,3f,21f,3f,3f,4f,3f);box(7f,13f,17f,21f);path(7f,3f,7f,8f,16f,8f,16f,3f)}
+                "share"->{path(7f,11f,17f,5f);path(7f,13f,17f,19f);c.drawCircle(5f,12f,3f,pen);c.drawCircle(19f,4f,3f,pen);c.drawCircle(19f,20f,3f,pen)}
                 "more"->{pen.style=Paint.Style.FILL;for(y in listOf(5f,12f,19f))c.drawCircle(12f,y,1.5f,pen)}
                 "file"->{path(5f,2f,14f,2f,20f,8f,20f,22f,5f,22f,5f,2f);path(14f,2f,14f,8f,20f,8f);path(8f,13f,17f,13f);path(8f,17f,17f,17f)}
                 "hand"->{path(8f,12f,8f,5f,10f,3f,12f,5f,12f,11f,14f,7f,16f,9f,16f,12f,18f,9f,20f,11f,20f,17f,16f,22f,9f,22f,3f,14f,5f,12f,8f,16f)}
@@ -226,7 +229,44 @@ class MainActivity : Activity() {
     }
     private fun pick(){if(doc!=null && undo.isNotEmpty()){AlertDialog.Builder(this).setMessage("Otevřít jiný dokument? Neukládané změny mohou být ztraceny.").setNegativeButton("Zrušit",null).setPositiveButton("Otevřít"){_,_->openPicker()}.show()}else openPicker()}
     private fun openPicker(){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE)},100)}
-    private fun saveAs(){startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_TITLE,"GenesisPDF-upraveno.pdf")},101)}
+    private fun exportName():String {
+        val safe=docName.substringAfterLast('/').substringAfterLast('\\').filter{it.code>=32&&it!=':'}.take(120).trim()
+        val stem=if(safe.endsWith(".pdf",ignoreCase=true))safe.dropLast(4) else safe
+        return (stem.ifBlank{"Dokument"})+"-upraveno.pdf"
+    }
+    private fun finishPendingEdit():Boolean {
+        if(panel.visibility!=View.VISIBLE)return true
+        toast("Nejdříve potvrďte nebo zrušte aktuální úpravu")
+        return false
+    }
+    private fun saveAs(){
+        if(doc==null||!finishPendingEdit())return
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_TITLE,exportName())},101)
+    }
+    private fun sharePdf(){
+        val pdf=doc?:run{toast("Nejdříve otevřete PDF");return}
+        if(!finishPendingEdit())return
+        try{
+            val root=File(cacheDir,"shared-pdf")
+            if(!root.isDirectory&&!root.mkdirs())error("Nelze připravit dokument")
+            // Keep recent shared copies available to receiving apps; prune only old copies.
+            val expiry=System.currentTimeMillis()-7L*24L*60L*60L*1000L
+            root.listFiles()?.filter{it.isDirectory&&it.lastModified()<expiry}?.forEach{it.deleteRecursively()}
+            val dir=File(root,java.util.UUID.randomUUID().toString());if(!dir.mkdir())error("Nelze připravit dokument")
+            val file=File(dir,exportName())
+            try{
+                pdf.save(file)
+                val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".share",file)
+                val send=Intent(Intent.ACTION_SEND).apply{
+                    type="application/pdf"
+                    putExtra(Intent.EXTRA_STREAM,uri)
+                    clipData=android.content.ClipData.newUri(contentResolver,"PDF dokument",uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(send,"Sdílet PDF").apply{addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);clipData=send.clipData})
+            }catch(e:Exception){dir.deleteRecursively();throw e}
+        }catch(e:Exception){toast("Sdílení se nezdařilo: "+(e.localizedMessage?: "neznámá chyba"))}
+    }
     override fun onActivityResult(req:Int,result:Int,data:Intent?){
         super.onActivityResult(req,result,data);if(result!=RESULT_OK)return
         val uri=data?.data?:return
