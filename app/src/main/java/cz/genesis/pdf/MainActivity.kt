@@ -40,7 +40,7 @@ class MainActivity : Activity() {
     private val accent=Color.rgb(109,79,224)
     private val surface=Color.rgb(29,27,42)
     private val subtle=Color.rgb(161,157,181)
-    private val foreground=Color.rgb(241,238,250)
+    private val textFg=Color.rgb(241,238,250)
     private val dark=Color.rgb(17,16,25)
     private var doc:PDDocument?=null
     private var page=0
@@ -79,14 +79,14 @@ class MainActivity : Activity() {
         setColor(color);cornerRadius=dp(radius).toFloat();if(stroke!=0)setStroke(dp(1),stroke)
     }
     private fun button(t:String, action:()->Unit)=Button(this).apply{
-        text=t;isAllCaps=false;textSize=14f;setTextColor(foreground);setTypeface(null,Typeface.BOLD)
+        text=t;isAllCaps=false;textSize=14f;setTextColor(textFg);setTypeface(null,Typeface.BOLD)
         minHeight=dp(44);minimumHeight=dp(44);minimumWidth=0;minWidth=0;setPadding(dp(13),0,dp(13),0)
         background=shape(surface,13);setOnClickListener{action()}
     }
     private fun primary(t:String, action:()->Unit)=button(t,action).apply{background=shape(accent,13);setTextColor(Color.WHITE)}
     private fun row()=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
     private fun col()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
-    private fun label(t:String)=TextView(this).apply{text=t;setTextColor(foreground);textSize=14f}
+    private fun label(t:String)=TextView(this).apply{text=t;setTextColor(textFg);textSize=14f}
     private fun small(t:String)=label(t).apply{textSize=12f;setTextColor(subtle)}
     private fun add(r:LinearLayout,t:String,action:()->Unit){r.addView(button(t,action),LinearLayout.LayoutParams(-2,dp(44)).apply{setMargins(dp(3),dp(3),dp(3),dp(3))})}
     private fun weighted(r:LinearLayout,v:View){r.addView(v,LinearLayout.LayoutParams(0,dp(46),1f).apply{setMargins(dp(3),dp(4),dp(3),dp(2))})}
@@ -108,7 +108,7 @@ class MainActivity : Activity() {
             val selected=id==mode
             t.background=if(selected)shape(Color.rgb(48,38,77),13) else null
             (t.getChildAt(0) as IconView).tint=if(selected)purple else subtle
-            (t.getChildAt(1) as TextView).setTextColor(if(selected)foreground else subtle)
+            (t.getChildAt(1) as TextView).setTextColor(if(selected)textFg else subtle)
         }
     }
     override fun onCreate(state:Bundle?){
@@ -169,7 +169,7 @@ class MainActivity : Activity() {
         }
     }
     private inner class IconView(private val name:String):View(this@MainActivity){
-        var tint:Int=foreground;set(v){field=v;invalidate()}
+        var tint:Int=textFg;set(v){field=v;invalidate()}
         private val pen=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=1.65f;strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND}
         override fun onDraw(c:Canvas){
             val side=min(width,height)*.58f;c.save();c.translate((width-side)/2,(height-side)/2);c.scale(side/24,side/24)
@@ -300,7 +300,7 @@ class MainActivity : Activity() {
         val title=row();title.addView(label("Váš podpis").apply{textSize=22f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f));add(title,"Otočit"){rotateScreen()};layout.addView(title)
         layout.addView(small("Podepište se prstem do bílé plochy.").apply{setPadding(0,0,0,dp(12))})
         val pad=SignaturePad().apply{background=shape(Color.WHITE,12);clipToOutline=true};layout.addView(pad,LinearLayout.LayoutParams(-1,dp(160)))
-        val save=CheckBox(this).apply{text="Uložit podpis do telefonu";setTextColor(foreground);buttonTintList=android.content.res.ColorStateList.valueOf(purple);isChecked=false};layout.addView(save)
+        val save=CheckBox(this).apply{text="Uložit podpis do telefonu";setTextColor(textFg);buttonTintList=android.content.res.ColorStateList.valueOf(purple);isChecked=false};layout.addView(save)
         val d=android.app.Dialog(this);d.setContentView(layout);d.window?.setBackgroundDrawableResource(android.R.color.transparent)
         val r=row();weighted(r,button("Smazat"){pad.strokes.clear();pad.invalidate()});weighted(r,primary("Potvrdit"){
             val points=pad.strokes.filter{it.size>=2}.map{it.toList()};if(points.isEmpty()){toast("Nejdříve nakreslete podpis");return@primary}
@@ -356,7 +356,7 @@ class MainActivity : Activity() {
         val titleRow=row();titleRow.addView(label(title).apply{textSize=19f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
         panel.addView(titleRow)
         val input=EditText(this).apply{
-            hint="Zadejte text";setText(initial);setSelection(text.length);setTextColor(foreground);setHintTextColor(subtle);textSize=16f
+            hint="Zadejte text";setText(initial);setSelection(text.length);setTextColor(textFg);setHintTextColor(subtle);textSize=16f
             background=shape(dark,12,Color.rgb(81,69,117));setPadding(dp(12),dp(10),dp(12),dp(10));setMinLines(2);maxLines=3
             inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
             gravity=Gravity.TOP or Gravity.START
