@@ -63,6 +63,11 @@ class MainActivity : Activity() {
     private var signActions:LinearLayout?=null
     private var signHint:TextView?=null
     private var textSelection:RectF?=null
+    private var draft:TextDraft?=null
+    private var snapEnabled=true
+    private var draftSizeLabel:TextView?=null
+    private var draftSizeSeek:SeekBar?=null
+    private var draftStatus:TextView?=null
     private var docName="Žádný dokument"
     private lateinit var documentTitle:TextView
     private lateinit var pageCount:TextView
@@ -75,7 +80,8 @@ class MainActivity : Activity() {
     private lateinit var toolsBar:LinearLayout
     private val undo=mutableListOf<File>()
     private val redo=mutableListOf<File>()
-    private data class Entry(val text:String,val x:Float,val y:Float,val w:Float,val h:Float,val size:Float)
+    private data class Entry(val text:String,val x:Float,val y:Float,val w:Float,val h:Float,val size:Float,val fontName:String)
+    private data class TextDraft(var rawX:Float,var rawY:Float,var x:Float,var y:Float,var size:Float=12f,var text:String="",var fontName:String="Roboto",var autoSize:Boolean=true,var snapX:Boolean=false,var snapY:Boolean=false,var lineY:Float?=null)
 
     private fun dp(v:Int)=(v*resources.displayMetrics.density).roundToInt()
     private fun toast(t:String)=Toast.makeText(this,t,Toast.LENGTH_LONG).show()
@@ -117,6 +123,7 @@ class MainActivity : Activity() {
     }
     override fun onCreate(state:Bundle?){
         super.onCreate(state);PDFBoxResourceLoader.init(applicationContext)
+        snapEnabled=getPreferences(MODE_PRIVATE).getBoolean("text_smart_snap",true)
         window.statusBarColor=dark;window.navigationBarColor=dark
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val root=col().apply{setBackgroundColor(dark);setPadding(dp(12),dp(5),dp(12),dp(5))}
@@ -159,6 +166,10 @@ class MainActivity : Activity() {
         setContentView(root)
         if(android.os.Build.VERSION.SDK_INT>=35) root.setOnApplyWindowInsetsListener { v, insets ->
             val bars=insets.getInsets(WindowInsets.Type.systemBars());val ime=insets.getInsets(WindowInsets.Type.ime())
+            val typingDraft=ime.bottom>bars.bottom&&draft!=null
+            bar.visibility=if(typingDraft)View.GONE else View.VISIBLE
+            toolsBar.visibility=if(typingDraft)View.GONE else View.VISIBLE
+            info.visibility=if(typingDraft)View.GONE else View.VISIBLE
             v.setPadding(dp(12)+bars.left,dp(5)+bars.top,dp(12)+bars.right,dp(5)+max(bars.bottom,ime.bottom));insets
         }
     }
@@ -295,7 +306,7 @@ class MainActivity : Activity() {
     private fun hideKeyboard(){
         (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(panel.windowToken,0)
     }
-    private fun resetSelection(){region=null;signature=null;textSelection=null;if(panel.isShown)hideKeyboard();panel.removeAllViews();panel.visibility=View.GONE;navigation.visibility=View.VISIBLE;canvasView.invalidate()}
+    private fun resetSelection(){region=null;signature=null;textSelection=null;draft=null;draftSizeLabel=null;draftSizeSeek=null;draftStatus=null;if(panel.isShown)hideKeyboard();panel.removeAllViews();panel.visibility=View.GONE;navigation.visibility=View.VISIBLE;canvasView.invalidate()}
     private fun selectMode(m:String){mode=m;resetSelection();updateInfo()}
     private fun show(index:Int){
         val pdf=doc?:return;if(index !in 0 until pdf.numberOfPages)return
@@ -309,7 +320,7 @@ class MainActivity : Activity() {
                     override fun writeString(text:String,positions:MutableList<TextPosition>){
                         if(text.isBlank()||positions.isEmpty())return
                         val f=positions.first();val l=positions.last()
-                        list.add(Entry(text.trim(),f.xDirAdj,f.yDirAdj,(l.xDirAdj+l.widthDirAdj-f.xDirAdj).coerceAtLeast(1f),f.heightDir.coerceAtLeast(5f),f.fontSizeInPt))
+                        list.add(Entry(text.trim(),f.xDirAdj,f.yDirAdj,(l.xDirAdj+l.widthDirAdj-f.xDirAdj).coerceAtLeast(1f),f.heightDir.coerceAtLeast(5f),f.fontSizeInPt,try{f.font.name?:"Roboto"}catch(_:Exception){"Roboto"}))
                     }
                 };stripper.startPage=index+1;stripper.endPage=index+1;stripper.getText(pdf)
             };entries=list
@@ -457,17 +468,131 @@ class MainActivity : Activity() {
         });panel.addView(actions);canvasView.invalidate()
         input.requestFocus();input.post{(getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(input,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)}
     }
-    private fun addText(x:Float,y:Float){
-        val near=entries.filter{abs(it.y-y)<12}.minByOrNull{abs(it.y-y)}
-        val targetY=near?.y?:y;val size=near?.size?.coerceIn(7f,30f)?:12f
-        textSheet("Přidat text","",RectF(x,targetY-size,min(pw,x+100f),targetY+3),"Vložit"){value->
-            if(value.isBlank()){resetSelection();return@textSheet}
-            editTransaction{
-                val pdf=doc!!;val p=pdf.getPage(page);if(p.rotation%360!=0)error("Přidávání textu na otočené stránce zatím není podporované")
-                val fontFile=File("/system/fonts/Roboto-Regular.ttf");val font=PDType0Font.load(pdf,fontFile)
-                val pt=pdfPoint(x,targetY);PDPageContentStream(pdf,p,PDPageContentStream.AppendMode.APPEND,true,true).use{cs->
-                    cs.beginText();cs.setFont(font,size);cs.setNonStrokingColor(0,0,0);cs.newLineAtOffset(pt.x,pt.y);cs.showText(value);cs.endText()
+    private fun draftTypeface(name:String):Typeface{
+        val n=name.lowercase(java.util.Locale.ROOT)
+        val family=when{n.contains("courier")||n.contains("mono")->"monospace";n.contains("times")||n.contains("serif")&&!n.contains("sans")->"serif";else->"sans-serif"}
+        val bold=n.contains("bold")||n.contains("black")||n.contains("demi")
+        val italic=n.contains("italic")||n.contains("oblique")
+        return Typeface.create(family,when{bold&&italic->Typeface.BOLD_ITALIC;bold->Typeface.BOLD;italic->Typeface.ITALIC;else->Typeface.NORMAL})
+    }
+    private fun embeddedFont(pdf:PDDocument,name:String):PDFont{
+        val n=name.lowercase(java.util.Locale.ROOT)
+        val bold=n.contains("bold")||n.contains("black")||n.contains("demi")
+        val italic=n.contains("italic")||n.contains("oblique")
+        val suffix=when{bold&&italic->"BoldItalic";bold->"Bold";italic->"Italic";else->"Regular"}
+        val candidates=when{
+            n.contains("courier")||n.contains("mono")->listOf("RobotoMono-$suffix.ttf","DroidSansMono.ttf")
+            n.contains("times")||n.contains("serif")&&!n.contains("sans")->listOf("NotoSerif-$suffix.ttf","NotoSerif-Regular.ttf")
+            else->listOf("Roboto-$suffix.ttf","Roboto-Regular.ttf")
+        }+listOf("Roboto-Regular.ttf","NotoSans-Regular.ttf")
+        val file=candidates.map{File("/system/fonts",it)}.firstOrNull{it.isFile}?:error("V zařízení nebylo nalezeno podporované písmo")
+        return PDType0Font.load(pdf,file)
+    }
+    private fun draftBounds(d:TextDraft):RectF{
+        val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=d.size;typeface=draftTypeface(d.fontName)}
+        val width=max(d.size*2,paint.measureText(d.text))
+        val fm=paint.fontMetrics
+        return RectF(d.x-2f,d.y+fm.ascent-2f,d.x+width+2f,d.y+fm.descent+2f)
+    }
+    private fun refreshDraftPreview(){
+        val d=draft?:return;textSelection=draftBounds(d)
+        draftSizeLabel?.text=String.format(java.util.Locale.forLanguageTag("cs-CZ"),"%.1f pt",d.size)
+        val desired=((d.size-6f)*2).roundToInt().coerceIn(0,60)
+        if(draftSizeSeek?.progress!=desired)draftSizeSeek?.progress=desired
+        draftStatus?.text=when{
+            draftBounds(d).right>pw->"Text přesahuje stránku – posuňte ho nebo zmenšete."
+            d.snapX&&d.snapY->"Zarovnáno vodorovně i svisle"
+            d.snapY->"Zarovnáno k řádku"
+            d.snapX->"Zarovnáno ke sloupci"
+            snapEnabled->"Přetáhněte text k řádku nebo sloupci"
+            else->"Volné umístění textu"
+        };canvasView.invalidate()
+    }
+    private fun adjustDraft(rawX:Float,rawY:Float){
+        val d=draft?:return;d.rawX=rawX.coerceIn(2f,max(2f,pw-3f));d.rawY=rawY.coerceIn(2f,max(2f,ph-3f))
+        val x=d.rawX;val y=d.rawY;d.x=x;d.y=y;d.snapX=false;d.snapY=false;d.lineY=null
+        if(snapEnabled){
+            val sameRow=entries.filter{abs(it.y-y)<=12f}.minByOrNull{
+                abs(it.y-y)*3f+max(0f,max(it.x-x,x-it.x-it.w))*.12f
+            }
+            val nearest=entries.minByOrNull{abs(it.y-y)*2f+max(0f,max(it.x-x,x-it.x-it.w))*.4f}
+            val reference=sameRow?:nearest?.takeIf{abs(it.y-y)<45f}
+            if(reference!=null&&d.autoSize){d.size=reference.size.coerceIn(6f,36f);d.fontName=reference.fontName}
+            val placeholder=entries.filter{
+                it.text.trim().length>=3&&it.text.trim().all{ch->ch=='.'||ch=='_'||ch=='-'||ch=='·'||ch==' '||ch=='–'||ch=='—'}&&
+                abs(it.y-y)<16f&&x>=it.x-12f&&x<=it.x+it.w+12f
+            }.minByOrNull{abs(it.y-y)}
+            if(placeholder!=null){
+                d.y=placeholder.y-2f;d.lineY=placeholder.y;d.snapY=true
+                if(abs(x-placeholder.x)<12f){d.x=placeholder.x;d.snapX=true}
+            }else if(sameRow!=null){
+                d.y=sameRow.y;d.snapY=true
+            }else{
+                val line=findLine(x,y)?.takeIf{abs(it.top-y)<=10f}
+                if(line!=null){d.y=line.top-2f;d.snapY=true;d.lineY=line.top
+                    if(abs(x-line.left)<10){d.x=line.left;d.snapX=true}}
+            }
+            if(!d.snapX){
+                val after=sameRow?.let{it.x+it.w+4f}
+                if(after!=null&&abs(x-after)<10f&&after<pw-6f){d.x=after;d.snapX=true}
+                else{
+                    val aligned=entries.filter{abs(it.y-d.y)>3f&&abs(it.y-d.y)<95f&&abs(it.x-x)<=8f}.minByOrNull{abs(it.x-x)+abs(it.y-d.y)*.035f}
+                    if(aligned!=null){d.x=aligned.x;d.snapX=true}
                 }
+            }
+        }
+        d.x=d.x.coerceIn(2f,max(2f,pw-3f))
+        d.y=d.y.coerceIn(d.size.coerceAtMost(ph-2f).coerceAtLeast(2f),max(2f,ph-2f))
+        refreshDraftPreview()
+    }
+    private fun addText(x:Float,y:Float){
+        val p=doc?.getPage(page)?:return
+        if(p.rotation%360!=0){toast("Přidávání textu na otočené stránce zatím není podporované");return}
+        region=null;signature=null;draft=TextDraft(x,y,x,y)
+        panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
+        val title=row();title.addView(label("Přidat text").apply{textSize=19f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
+        val snap=CheckBox(this).apply{text="Snap";textSize=13f;setTextColor(textFg);buttonTintList=android.content.res.ColorStateList.valueOf(purple);isChecked=snapEnabled}
+        title.addView(snap);panel.addView(title)
+        val input=EditText(this).apply{
+            hint="Zadejte text";setTextColor(textFg);setHintTextColor(subtle);textSize=16f
+            background=shape(dark,12,Color.rgb(81,69,117));setPadding(dp(12),dp(10),dp(12),dp(10));setSingleLine(true)
+            inputType=android.text.InputType.TYPE_CLASS_TEXT
+        }
+        panel.addView(input,LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(5);bottomMargin=dp(4)})
+        val sizeRow=row();sizeRow.addView(small("Velikost písma"),LinearLayout.LayoutParams(0,-2,1f))
+        val auto=button("Auto"){val d=draft?:return@button;d.autoSize=true;adjustDraft(d.rawX,d.rawY)}.apply{textSize=12f}
+        sizeRow.addView(auto,LinearLayout.LayoutParams(dp(54),dp(35)))
+        draftSizeLabel=label("12 pt");sizeRow.addView(draftSizeLabel);panel.addView(sizeRow)
+        draftSizeSeek=SeekBar(this).apply{
+            max=60;progress=12;progressTintList=android.content.res.ColorStateList.valueOf(purple);thumbTintList=android.content.res.ColorStateList.valueOf(purple)
+            setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
+                override fun onProgressChanged(sb:SeekBar?,p:Int,from:Boolean){if(from){val d=draft?:return;d.autoSize=false;d.size=6f+p*.5f;adjustDraft(d.rawX,d.rawY)}}
+                override fun onStartTrackingTouch(sb:SeekBar?){}
+                override fun onStopTrackingTouch(sb:SeekBar?){}
+            })
+        }
+        panel.addView(draftSizeSeek)
+        draftStatus=small("").apply{setTextColor(Color.rgb(107,220,165));setPadding(0,dp(2),0,dp(2))};panel.addView(draftStatus)
+        val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary("Vložit"){commitDraft()});panel.addView(actions)
+        input.addTextChangedListener(object:android.text.TextWatcher{
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){val d=draft?:return;d.text=s?.toString()?.replace('\n',' ')?: "";refreshDraftPreview()}
+            override fun afterTextChanged(e:android.text.Editable?){}
+        })
+        snap.setOnCheckedChangeListener{_,checked->snapEnabled=checked;getPreferences(MODE_PRIVATE).edit().putBoolean("text_smart_snap",checked).apply();draft?.let{adjustDraft(it.rawX,it.rawY)}}
+        adjustDraft(x,y)
+    }
+    private fun commitDraft(){
+        val d=draft?:return;val value=d.text.trim();if(value.isEmpty()){toast("Zadejte text");return}
+        if(draftBounds(d).right>pw){toast("Text se nevejde na stránku. Zmenšete ho nebo posuňte.");return}
+        hideKeyboard()
+        editTransaction{
+            val pdf=doc!!;val p=pdf.getPage(page)
+            val font=embeddedFont(pdf,d.fontName)
+            val width=font.getStringWidth(value)*d.size/1000f
+            if(d.x+width>pw)error("Text přesahuje stránku. Zmenšete ho nebo posuňte.")
+            val pt=pdfPoint(d.x,d.y);PDPageContentStream(pdf,p,PDPageContentStream.AppendMode.APPEND,true,true).use{cs->
+                cs.beginText();cs.setFont(font,d.size);cs.setNonStrokingColor(0,0,0);cs.newLineAtOffset(pt.x,pt.y);cs.showText(value);cs.endText()
             }
         }
     }
@@ -547,7 +672,7 @@ class MainActivity : Activity() {
         }
     }
     private inner class PageView:View(this@MainActivity){
-        private val paint=Paint(3);private var zoom=1f;private var panX=0f;private var panY=0f;private var downX=0f;private var downY=0f;private var lastX=0f;private var lastY=0f;private var moved=false;private var dragging=false;private var pinched=false
+        private val paint=Paint(3);private var zoom=1f;private var panX=0f;private var panY=0f;private var downX=0f;private var downY=0f;private var lastX=0f;private var lastY=0f;private var moved=false;private var dragging=false;private var draftDragging=false;private var pinched=false
         private val bounds=RectF()
         private val scaler=ScaleGestureDetector(this@MainActivity,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){override fun onScale(d:ScaleGestureDetector):Boolean{zoom=(zoom*d.scaleFactor).coerceIn(1f,5f);if(zoom==1f){panX=0f;panY=0f};pinched=true;invalidate();return true}})
         fun resetZoom(){zoom=1f;panX=0f;panY=0f}
@@ -559,6 +684,15 @@ class MainActivity : Activity() {
                 c.save();c.clipRect(bounds);c.translate(bounds.left,bounds.top);c.scale(bounds.width()/pw,bounds.height()/ph)
                 paint.color=Color.argb(48,149,112,250);paint.style=Paint.Style.FILL;c.drawRect(q,paint);paint.color=accent;paint.style=Paint.Style.STROKE;paint.strokeWidth=1.5f;c.drawRect(q,paint);c.restore()
             }
+            draft?.let{d->
+                c.save();c.clipRect(bounds);c.translate(bounds.left,bounds.top);c.scale(bounds.width()/pw,bounds.height()/ph)
+                paint.color=Color.rgb(24,166,83);paint.style=Paint.Style.STROKE;paint.strokeWidth=1.2f;paint.pathEffect=DashPathEffect(floatArrayOf(5f,3f),0f)
+                if(d.snapY)c.drawLine(0f,d.lineY?:d.y,pw,d.lineY?:d.y,paint)
+                if(d.snapX)c.drawLine(d.x,0f,d.x,ph,paint)
+                paint.pathEffect=null;paint.style=Paint.Style.FILL;paint.color=Color.BLACK;paint.textSize=d.size;paint.typeface=draftTypeface(d.fontName);paint.textAlign=Paint.Align.LEFT
+                c.drawText(d.text.ifEmpty{"Aa"},d.x,d.y,paint);paint.typeface=Typeface.DEFAULT
+                c.restore()
+            }
             val r=region?:return;c.save();c.clipRect(bounds);c.translate(bounds.left,bounds.top);c.scale(bounds.width()/pw,bounds.height()/ph)
             val s=signature;val box=if(s==null)r else signRect()
             paint.color=Color.argb(45,125,82,220);paint.style=Paint.Style.FILL;c.drawRect(box,paint);paint.color=purple;paint.style=Paint.Style.STROKE;paint.strokeWidth=1.1f;c.drawRect(box,paint)
@@ -569,10 +703,10 @@ class MainActivity : Activity() {
         override fun onTouchEvent(e:MotionEvent):Boolean{
             if(bmp==null)return true;scaler.onTouchEvent(e);geometry();val p=point(e.x,e.y)
             when(e.actionMasked){
-                MotionEvent.ACTION_DOWN->{downX=e.x;downY=e.y;lastX=e.x;lastY=e.y;moved=false;pinched=false;dragging=mode=="sign"&&region!=null&&(if(signature==null)region!!.contains(p.x,p.y) else signRect().contains(p.x,p.y))}
-                MotionEvent.ACTION_POINTER_DOWN->{pinched=true;dragging=false}
-                MotionEvent.ACTION_MOVE->{if(!scaler.isInProgress&&!pinched){if(hypot(e.x-downX,e.y-downY)>dp(6))moved=true;if(moved){if(dragging){val r=region!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;val box=if(signature==null)RectF(r) else signRect();val mx=dx.coerceIn(-box.left,pw-box.right);val my=dy.coerceIn(-box.top,ph-box.bottom);r.offset(mx,my);this@MainActivity.baseline=if(signature==null)r.bottom else box.bottom+my+offset;detected=false}else if(zoom>1){panX+=e.x-lastX;panY+=e.y-lastY};invalidate()}};lastX=e.x;lastY=e.y}
-                MotionEvent.ACTION_UP->{if(pinched)return true;if(moved&&dragging){if(signature!=null){showAdjust();return true};val r=region!!;val line=findLine(r.centerX(),r.bottom);if(line!=null&&abs(line.top-r.bottom)<12){r.offset(0f,line.top-r.bottom);this@MainActivity.baseline=r.bottom;detected=true};showSelection()}else if(!moved&&bounds.contains(e.x,e.y)){when(mode){"sign"->{if(region?.contains(p.x,p.y)==true&&signature==null)chooseOrDraw() else if(signature==null)chooseSign(p.x,p.y)};"add"->addText(p.x,p.y);"edit"->editText(p.x,p.y,false);"erase"->editText(p.x,p.y,true)}}}
+                MotionEvent.ACTION_DOWN->{downX=e.x;downY=e.y;lastX=e.x;lastY=e.y;moved=false;pinched=false;dragging=mode=="sign"&&region!=null&&(if(signature==null)region!!.contains(p.x,p.y) else signRect().contains(p.x,p.y));draftDragging=mode=="add"&&draft?.let{RectF(draftBounds(it)).apply{inset(-8f,-8f)}.contains(p.x,p.y)}==true}
+                MotionEvent.ACTION_POINTER_DOWN->{pinched=true;dragging=false;draftDragging=false}
+                MotionEvent.ACTION_MOVE->{if(!scaler.isInProgress&&!pinched){if(hypot(e.x-downX,e.y-downY)>dp(6))moved=true;if(moved){if(draftDragging){val d=draft!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;adjustDraft(d.rawX+dx,d.rawY+dy)}else if(dragging){val r=region!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;val box=if(signature==null)RectF(r) else signRect();val mx=dx.coerceIn(-box.left,pw-box.right);val my=dy.coerceIn(-box.top,ph-box.bottom);r.offset(mx,my);this@MainActivity.baseline=if(signature==null)r.bottom else box.bottom+my+offset;detected=false}else if(zoom>1){panX+=e.x-lastX;panY+=e.y-lastY};invalidate()}};lastX=e.x;lastY=e.y}
+                MotionEvent.ACTION_UP->{if(pinched)return true;if(moved&&dragging){if(signature!=null){showAdjust();return true};val r=region!!;val line=findLine(r.centerX(),r.bottom);if(line!=null&&abs(line.top-r.bottom)<12){r.offset(0f,line.top-r.bottom);this@MainActivity.baseline=r.bottom;detected=true};showSelection()}else if(!moved&&bounds.contains(e.x,e.y)){when(mode){"sign"->{if(region?.contains(p.x,p.y)==true&&signature==null)chooseOrDraw() else if(signature==null)chooseSign(p.x,p.y)};"add"->if(draft==null)addText(p.x,p.y) else adjustDraft(p.x,p.y);"edit"->editText(p.x,p.y,false);"erase"->editText(p.x,p.y,true)}}}
             };return true
         }
     }
