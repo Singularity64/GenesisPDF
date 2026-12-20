@@ -397,13 +397,15 @@ class MainActivity : Activity() {
         // Preserve the physical aspect ratio by using the same scale on both axes.
         return strokes.map{line->line.map{PointF((it.x-x)/w,(it.y-y)/w)}}
     }
-    private fun setSignature(s:List<List<PointF>>){signature=s;signRatio=(1f/s.flatten().maxOf{it.y}.coerceAtLeast(.02f)).coerceIn(.35f,25f);signSize=100;offset=4f;showAdjust()}
+    private fun setSignature(s:List<List<PointF>>){signature=s;signRatio=(1f/s.flatten().maxOf{it.y}.coerceAtLeast(.02f)).coerceIn(.35f,25f);signSize=100;offset=if(detected)1.5f*72f/25.4f else 0f;showAdjust()}
     private fun signRect():RectF{
         val r=region?:return RectF()
-        val hmax=(baseline-offset).coerceAtLeast(0f)
-        val fit=min(r.width()*.92f,min(54f,hmax)*signRatio)
-        val w=min(fit*signSize/100f,min(pw-r.left,hmax*signRatio)).coerceAtLeast(0f)
-        return RectF(r.left,baseline-offset-w/signRatio,r.left+w,baseline-offset)
+        // Size remains independent of the vertical offset; the anchor is clamped only at page edges.
+        val fit=min(r.width()*.92f,54f*signRatio)
+        val w=min(fit*signSize/100f,min(pw-r.left,ph*signRatio)).coerceAtLeast(0f)
+        val h=w/signRatio
+        val bottom=(baseline-offset).coerceIn(h,ph)
+        return RectF(r.left,bottom-h,r.left+w,bottom)
     }
     private fun showAdjust(){
         panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
@@ -416,8 +418,14 @@ class MainActivity : Activity() {
             val r=row();r.addView(small(name),LinearLayout.LayoutParams(0,-2,1f));val value=label(display(progress));r.addView(value);panel.addView(r)
             panel.addView(SeekBar(this).apply{this.max=max;this.progress=progress;progressTintList=android.content.res.ColorStateList.valueOf(purple);thumbTintList=android.content.res.ColorStateList.valueOf(purple);setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{override fun onProgressChanged(s:SeekBar?,p:Int,from:Boolean){callback(p);value.text=display(p);canvasView.invalidate()};override fun onStartTrackingTouch(s:SeekBar?){};override fun onStopTrackingTouch(s:SeekBar?){} })})
         }
-        seek("Velikost podpisu",160,80,{ "${it+20} %" }){signSize=it+20}
-        seek("Odsazení od linky",14,offset.toInt(),{String.format(java.util.Locale.forLanguageTag("cs-CZ"),"%.1f mm",it*25.4/72)}){offset=it.toFloat()}
+        seek("Velikost podpisu",160,(signSize-20).coerceIn(0,160),{ "${it+20} %" }){signSize=it+20}
+        val offsetTick=(offset*25.4f/72f*2f+50f).roundToInt().coerceIn(0,100)
+        seek(if(detected)"Odsazení od linky ↑ / ↓" else "Svislý posun ↑ / ↓",100,offsetTick,{
+            val mm=(baseline-signRect().bottom)*25.4f/72f
+            val direction=if(mm>0.05f)" ↑" else if(mm<-.05f)" ↓" else ""
+            String.format(java.util.Locale.forLanguageTag("cs-CZ"),"%.1f mm",abs(mm))+direction
+        }){offset=(it-50)*.5f*72f/25.4f}
+        panel.addView(small("Podpis můžete také přetáhnout prstem.").apply{setPadding(0,dp(2),0,dp(4))})
         val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary("Vložit"){applySignature()});panel.addView(actions);canvasView.invalidate()
     }
     private fun applySignature(){
@@ -561,10 +569,10 @@ class MainActivity : Activity() {
         override fun onTouchEvent(e:MotionEvent):Boolean{
             if(bmp==null)return true;scaler.onTouchEvent(e);geometry();val p=point(e.x,e.y)
             when(e.actionMasked){
-                MotionEvent.ACTION_DOWN->{downX=e.x;downY=e.y;lastX=e.x;lastY=e.y;moved=false;pinched=false;dragging=mode=="sign"&&signature==null&&region?.contains(p.x,p.y)==true}
+                MotionEvent.ACTION_DOWN->{downX=e.x;downY=e.y;lastX=e.x;lastY=e.y;moved=false;pinched=false;dragging=mode=="sign"&&region!=null&&(if(signature==null)region!!.contains(p.x,p.y) else signRect().contains(p.x,p.y))}
                 MotionEvent.ACTION_POINTER_DOWN->{pinched=true;dragging=false}
-                MotionEvent.ACTION_MOVE->{if(!scaler.isInProgress&&!pinched){if(hypot(e.x-downX,e.y-downY)>dp(6))moved=true;if(moved){if(dragging){val r=region!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;r.offset(dx.coerceIn(-r.left,pw-r.right),dy.coerceIn(-r.top,ph-r.bottom));this@MainActivity.baseline=r.bottom;detected=false}else if(zoom>1){panX+=e.x-lastX;panY+=e.y-lastY};invalidate()}};lastX=e.x;lastY=e.y}
-                MotionEvent.ACTION_UP->{if(pinched)return true;if(moved&&dragging){val r=region!!;val line=findLine(r.centerX(),r.bottom);if(line!=null&&abs(line.top-r.bottom)<12){r.offset(0f,line.top-r.bottom);this@MainActivity.baseline=r.bottom;detected=true};showSelection()}else if(!moved&&bounds.contains(e.x,e.y)){when(mode){"sign"->{if(region?.contains(p.x,p.y)==true&&signature==null)chooseOrDraw() else if(signature==null)chooseSign(p.x,p.y)};"add"->addText(p.x,p.y);"edit"->editText(p.x,p.y,false);"erase"->editText(p.x,p.y,true)}}}
+                MotionEvent.ACTION_MOVE->{if(!scaler.isInProgress&&!pinched){if(hypot(e.x-downX,e.y-downY)>dp(6))moved=true;if(moved){if(dragging){val r=region!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;val box=if(signature==null)RectF(r) else signRect();val mx=dx.coerceIn(-box.left,pw-box.right);val my=dy.coerceIn(-box.top,ph-box.bottom);r.offset(mx,my);this@MainActivity.baseline=if(signature==null)r.bottom else box.bottom+my+offset;detected=false}else if(zoom>1){panX+=e.x-lastX;panY+=e.y-lastY};invalidate()}};lastX=e.x;lastY=e.y}
+                MotionEvent.ACTION_UP->{if(pinched)return true;if(moved&&dragging){if(signature!=null){showAdjust();return true};val r=region!!;val line=findLine(r.centerX(),r.bottom);if(line!=null&&abs(line.top-r.bottom)<12){r.offset(0f,line.top-r.bottom);this@MainActivity.baseline=r.bottom;detected=true};showSelection()}else if(!moved&&bounds.contains(e.x,e.y)){when(mode){"sign"->{if(region?.contains(p.x,p.y)==true&&signature==null)chooseOrDraw() else if(signature==null)chooseSign(p.x,p.y)};"add"->addText(p.x,p.y);"edit"->editText(p.x,p.y,false);"erase"->editText(p.x,p.y,true)}}}
             };return true
         }
     }
