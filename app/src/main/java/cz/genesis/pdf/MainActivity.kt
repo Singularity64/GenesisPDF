@@ -46,6 +46,10 @@ class MainActivity : Activity() {
     private var originalFile:File?=null
     private var sourcePreview=true
     private var readOnly=false
+    private var annotationOnly=false
+    private var annotationFile:File?=null
+    private var accessPassword=""
+    private var pendingUnlock:File?=null
     private var pageError:String?=null
     private var page=0
     private var mode="view"
@@ -198,13 +202,14 @@ class MainActivity : Activity() {
     }
     private fun vMenu(anchor:View){
         PopupMenu(this,anchor).apply{
-            menu.add("Přizpůsobit stránce");menu.add("Otočit obrazovku");menu.add("Otevřít PDF");menu.add("Uložit jako");menu.add("Sdílet PDF")
+            menu.add("Přizpůsobit stránce");menu.add("Otočit obrazovku");menu.add("Otevřít PDF");menu.add("Uložit jako");menu.add("Sdílet PDF");if(doc?.isEncrypted==true&&readOnly)menu.add("Odemknout pro úpravy")
             setOnMenuItemClickListener{item->when(item.title.toString()){
                 "Přizpůsobit stránce"->{canvasView.resetZoom();canvasView.invalidate()}
                 "Otočit obrazovku"->rotateScreen()
                 "Otevřít PDF"->pick()
                 "Uložit jako"->if(doc!=null)saveAs()
                 "Sdílet PDF"->sharePdf()
+                "Odemknout pro úpravy"->unlockForEditing()
             };true};show()
         }
     }
@@ -266,7 +271,7 @@ class MainActivity : Activity() {
     private fun exportName():String {
         val safe=docName.substringAfterLast('/').substringAfterLast('\\').filter{it.code>=32&&it!=':'}.take(120).trim()
         val stem=if(safe.endsWith(".pdf",ignoreCase=true))safe.dropLast(4) else safe
-        return (stem.ifBlank{"Dokument"})+(if(readOnly) ".pdf" else "-upraveno.pdf")
+        return (stem.ifBlank{"Dokument"})+(if(readOnly&&!annotationOnly) ".pdf" else "-upraveno.pdf")
     }
     private fun finishPendingEdit():Boolean {
         if(panel.visibility!=View.VISIBLE)return true
@@ -289,7 +294,7 @@ class MainActivity : Activity() {
             val dir=File(root,java.util.UUID.randomUUID().toString());if(!dir.mkdir())error("Nelze připravit dokument")
             val file=File(dir,exportName())
             try{
-                if(readOnly) originalFile!!.copyTo(file,overwrite=true) else pdf.save(file)
+                if(readOnly) (annotationFile?:originalFile!!).copyTo(file,overwrite=true) else pdf.save(file)
                 val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".share",file)
                 val send=Intent(Intent.ACTION_SEND).apply{
                     type="application/pdf"
@@ -303,28 +308,65 @@ class MainActivity : Activity() {
     }
     private fun openPdf(uri:Uri){
         var file:File?=null
-        var next:PDDocument?=null
         try{
             info.text="Načítám PDF…"
             val source=File.createTempFile("source-",".pdf",cacheDir);file=source
             val input=contentResolver.openInputStream(uri)?:error("Soubor nelze číst")
             input.use{i->source.outputStream().use{i.copyTo(it)}}
-            val opened=PDDocument.load(source);next=opened
-            if(opened.numberOfPages==0)error("Prázdný dokument")
-            val protectedDoc=opened.isEncrypted||!opened.currentAccessPermission.canModify()
             val name=try{contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0) else null}?: "Dokument.pdf"}catch(_:Exception){"Dokument.pdf"}
-            doc?.close();originalFile?.delete()
-            doc=opened;originalFile=source;next=null;file=null
-            sourcePreview=true;readOnly=protectedDoc;mode="view";pageError=null
+            try{loadSource(source,name,"");file=null}
+            catch(e:com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException){
+                file=null;pendingUnlock=source
+                requestPassword("Heslo k PDF","Zadejte heslo pro otevření dokumentu.",{pass->
+                    try{loadSource(source,name,pass);pendingUnlock=null;true}
+                    catch(e:Exception){toast("PDF nelze otevřít: "+(e.localizedMessage?:"nesprávné heslo"));false}
+                },{source.delete();pendingUnlock=null;updateInfo()})
+            }
+        }catch(e:Exception){file?.delete();val message="PDF nelze otevřít: "+(e.localizedMessage?: "neznámá chyba");info.text=message;toast(message)}
+    }
+    private fun requestPassword(title:String,message:String,action:(String)->Boolean,cancel:()->Unit){
+        val input=EditText(this).apply{inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD;setSingleLine(true);hint="Heslo"}
+        val wrap=col().apply{setPadding(dp(20),dp(8),dp(20),0);addView(input)}
+        val d=AlertDialog.Builder(this).setTitle(title).setMessage(message).setView(wrap)
+            .setNegativeButton("Zrušit"){_,_->cancel()}.setPositiveButton("Potvrdit",null).create()
+        d.setOnCancelListener{cancel()}
+        d.show();d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+            if(action(input.text.toString())){input.text.clear();d.dismiss()}
+        }
+    }
+    private fun loadSource(source:File,name:String,password:String){
+        val opened=PDDocument.load(source,password)
+        try{
+            if(opened.numberOfPages==0)error("Prázdný dokument")
+            val access=opened.currentAccessPermission
+            val signed=opened.signatureDictionaries.isNotEmpty()
+            val protectedDoc=opened.isEncrypted||!access.canModify()||signed
+            val annotations=protectedDoc&&access.canModifyAnnotations()&&!signed
+            doc?.close();annotationFile?.delete();annotationFile=null;originalFile?.delete()
+            doc=opened;originalFile=source;accessPassword=password
+            sourcePreview=true;readOnly=protectedDoc;annotationOnly=annotations;mode="view";pageError=null
             docName=name;documentTitle.text=docName;empty.visibility=View.GONE
             undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear()
             page=0;show(0)
-        }catch(e:Exception){
-            try{next?.close()}catch(_:Exception){}
-            file?.delete()
-            val message=if(e is com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException) "PDF vyžaduje heslo." else "PDF nelze otevřít: "+(e.localizedMessage?: "neznámá chyba")
-            info.text=message;toast(message)
-        }
+        }catch(e:Exception){opened.close();throw e}
+    }
+    private fun unlockForEditing(){
+        val source=annotationFile?:originalFile?:return
+        if(doc?.signatureDictionaries?.isNotEmpty()==true){toast("Digitálně podepsané PDF nelze měnit bez porušení podpisu.");return}
+        requestPassword("Odemknout pro úpravy","Zadejte heslo vlastníka. Vytvoří se nová upravitelná kopie bez původní ochrany.",{pass->
+            var opened:PDDocument?=null
+            try{
+                if(pass.isEmpty())error("Zadejte heslo vlastníka")
+                val next=PDDocument.load(source,pass);opened=next
+                if(!next.currentAccessPermission.isOwnerPermission)error("Heslo neposkytuje oprávnění vlastníka")
+                // Only a successfully authenticated owner can create an unlocked editing copy.
+                next.setAllSecurityToBeRemoved(true)
+                doc?.close();doc=next;opened=null
+                readOnly=false;annotationOnly=false;sourcePreview=false;mode="view";accessPassword=""
+                undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear()
+                show(page);true
+            }catch(e:Exception){opened?.close();toast("Odemknutí selhalo: "+(e.localizedMessage?:"nesprávné heslo"));false}
+        },{})
     }
     override fun onActivityResult(req:Int,result:Int,data:Intent?){
         super.onActivityResult(req,result,data);if(result!=RESULT_OK)return
@@ -334,14 +376,41 @@ class MainActivity : Activity() {
             val pdf=doc?:return
             var temporary:File?=null
             try{
-                val out=if(readOnly) originalFile!! else File.createTempFile("export-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
+                val out=if(readOnly) (annotationFile?:originalFile!!) else File.createTempFile("export-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
                 (contentResolver.openOutputStream(uri,"wt")?:error("Nelze zapisovat")).use{o->out.inputStream().use{it.copyTo(o)}}
                 toast("PDF uloženo")
             }catch(e:Exception){toast("Uložení selhalo: "+(e.localizedMessage?: "neznámá chyba"))}
             finally{temporary?.delete()}
         }
     }
-    private fun snapshot():File{val f=File.createTempFile("state-",".pdf",cacheDir);doc!!.save(f);return f}
+    private fun snapshot():File{
+        val f=File.createTempFile("state-",".pdf",cacheDir)
+        try{if(annotationOnly)(annotationFile?:originalFile!!).copyTo(f,overwrite=true) else doc!!.save(f);return f}
+        catch(e:Exception){f.delete();throw e}
+    }
+    private fun annotationTransaction(operation:()->Unit){
+        val pdf=doc?:return
+        if(!annotationOnly||!pdf.currentAccessPermission.canModifyAnnotations())return
+        val old=try{snapshot()}catch(e:Exception){toast("Nelze uložit stav");return}
+        val out=File.createTempFile("annotation-",".pdf",cacheDir)
+        val index=page
+        val expectedBefore=pdf.getPage(index).annotations.size
+        try{
+            operation()
+            out.outputStream().use{o->pdf.saveIncremental(o,setOf(pdf.getPage(index).cosObject))}
+            val next=PDDocument.load(out,accessPassword)
+            if(next.getPage(index).annotations.size<=expectedBefore||next.isEncrypted!=pdf.isEncrypted){
+                next.close();error("Anotaci nelze bezpečně uložit")
+            }
+            pdf.close();annotationFile?.delete();annotationFile=out;doc=next;sourcePreview=true
+            undo.add(old);while(undo.size>8)undo.removeAt(0).delete()
+            redo.forEach{it.delete()};redo.clear();show(index)
+        }catch(e:Exception){
+            out.delete();try{pdf.close()}catch(_:Exception){}
+            doc=PDDocument.load(annotationFile?:originalFile!!,accessPassword);old.delete();show(index)
+            toast("Anotaci nelze vložit: "+(e.localizedMessage?:"neznámá chyba"))
+        }
+    }
     private fun editTransaction(operation:()->Unit){
         if(readOnly){toast("Chráněné PDF – pouze čtení");return}
         sourcePreview=false
@@ -349,10 +418,21 @@ class MainActivity : Activity() {
         try{operation();undo.add(old);while(undo.size>8)undo.removeAt(0).delete();redo.forEach{it.delete()};redo.clear();show(page)}
         catch(e:Exception){doc?.close();doc=PDDocument.load(old);old.delete();show(page);toast(e.localizedMessage?:"Úprava selhala")}
     }
-    private fun history(from:MutableList<File>,to:MutableList<File>){if(from.isEmpty()||doc==null||readOnly)return;sourcePreview=false;try{val current=snapshot();val prior=from.removeAt(from.lastIndex);val restored=PDDocument.load(prior);doc?.close();doc=restored;to.add(current);prior.delete();show(page.coerceAtMost(restored.numberOfPages-1))}catch(e:Exception){toast("Změnu nelze obnovit")}}
+    private fun history(from:MutableList<File>,to:MutableList<File>){
+        if(from.isEmpty()||doc==null||(readOnly&&!annotationOnly))return
+        var current:File?=null
+        try{
+            current=snapshot();val prior=from.last()
+            val restored=if(annotationOnly)PDDocument.load(prior,accessPassword)else PDDocument.load(prior)
+            doc?.close();doc=restored;from.removeAt(from.lastIndex);to.add(current);current=null
+            if(annotationOnly){annotationFile?.delete();annotationFile=prior;sourcePreview=true}
+            else{prior.delete();sourcePreview=false}
+            show(page.coerceAtMost(restored.numberOfPages-1))
+        }catch(e:Exception){current?.delete();toast("Změnu nelze obnovit")}
+    }
     private fun updateInfo(){
         pageCount.text=if(doc==null)"—" else "${page+1} / ${doc!!.numberOfPages}"
-        info.text=pageError?:if(doc==null)"Otevřete PDF" else if(readOnly)"Chráněné PDF • pouze čtení" else when(mode){"sign"->"Klepněte na místo podpisu";"add"->"Klepněte na místo pro text";"edit"->"Klepněte na text, který chcete upravit";"erase"->"Klepněte na text k odstranění";else->"Dvěma prsty přiblížíte dokument"}
+        info.text=pageError?:if(doc==null)"Otevřete PDF" else if(annotationOnly)when(mode){"sign"->"Vyberte místo podpisu (anotace)";"add"->"Vyberte místo poznámky";else->"Chráněné PDF • podpis a poznámky povoleny"} else if(readOnly)"Chráněné PDF • pouze čtení" else when(mode){"sign"->"Klepněte na místo podpisu";"add"->"Klepněte na místo pro text";"edit"->"Klepněte na text, který chcete upravit";"erase"->"Klepněte na text k odstranění";else->"Dvěma prsty přiblížíte dokument"}
         refreshTools()
     }
     private fun hideKeyboard(){
@@ -360,7 +440,10 @@ class MainActivity : Activity() {
     }
     private fun resetSelection(){region=null;signature=null;textSelection=null;draft=null;draftSizeLabel=null;draftSizeSeek=null;draftStatus=null;if(panel.isShown)hideKeyboard();panel.removeAllViews();panel.visibility=View.GONE;navigation.visibility=View.VISIBLE;canvasView.invalidate()}
     private fun selectMode(m:String){
-        if(readOnly&&m!="view"){toast("Chráněné PDF – úpravy nejsou dostupné");return}
+        if(readOnly&&m!="view"&&!(annotationOnly&&m in listOf("sign","add"))){
+            if(doc?.isEncrypted==true)unlockForEditing() else toast("Dokument nedovoluje změny obsahu")
+            return
+        }
         mode=m;resetSelection();updateInfo()
     }
     private fun nativeBitmap(file:File,index:Int):Bitmap{
@@ -379,7 +462,7 @@ class MainActivity : Activity() {
     private fun renderBitmap(pdf:PDDocument,index:Int):Bitmap{
         var temporary:File?=null
         try{
-            val f=if(sourcePreview) originalFile!! else File.createTempFile("preview-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
+            val f=if(sourcePreview) (annotationFile?:originalFile!!) else File.createTempFile("preview-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
             return nativeBitmap(f,index)
         }catch(e:Exception){
             android.util.Log.w("GenesisPDF","Native preview unavailable, using PDFBox renderer",e)
@@ -574,6 +657,36 @@ class MainActivity : Activity() {
     }
     private fun applySignature(){
         val s=signature?:return;val r=signRect();if(r.width()<1f){toast("Není dost prostoru");return}
+        if(annotationOnly){
+            annotationTransaction{
+                val pdf=doc!!;val p=pdf.getPage(page)
+                val lines=s.map{stroke->stroke.map{v->pdfPoint(r.left+v.x*r.width(),r.top+v.y*r.width())}}
+                val points=lines.flatten()
+                val left=points.minOf{it.x}-2f;val bottom=points.minOf{it.y}-2f
+                val width=(points.maxOf{it.x}-left+2f).coerceAtLeast(4f)
+                val height=(points.maxOf{it.y}-bottom+2f).coerceAtLeast(4f)
+                val dict=COSDictionary().apply{setName(COSName.SUBTYPE,"Ink")}
+                val ann=com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup(dict)
+                ann.rectangle=com.tom_roush.pdfbox.pdmodel.common.PDRectangle(left,bottom,width,height)
+                ann.isPrinted=true
+                ann.contents="Vlastnoruční podpis (anotace)"
+                ann.color=com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor(floatArrayOf(Color.red(ink)/255f,Color.green(ink)/255f,Color.blue(ink)/255f),com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB.INSTANCE)
+                val inkList=COSArray()
+                for(line in lines){val a=COSArray();for(pt in line){a.add(COSFloat(pt.x));a.add(COSFloat(pt.y))};inkList.add(a)}
+                dict.setItem(COSName.getPDFName("InkList"),inkList)
+                val appearance=com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAppearanceStream(pdf)
+                appearance.setBBox(com.tom_roush.pdfbox.pdmodel.common.PDRectangle(width,height))
+                appearance.resources=com.tom_roush.pdfbox.pdmodel.PDResources()
+                PDPageContentStream(pdf,appearance).use{cs->
+                    cs.setStrokingColor(Color.red(ink),Color.green(ink),Color.blue(ink));cs.setLineWidth((r.width()/115f).coerceIn(.65f,1.8f));cs.setLineCapStyle(1);cs.setLineJoinStyle(1)
+                    for(line in lines){val a=line.first();cs.moveTo(a.x-left,a.y-bottom);for(pt in line.drop(1))cs.lineTo(pt.x-left,pt.y-bottom);cs.stroke()}
+                }
+                ann.appearance=com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAppearanceDictionary().apply{setNormalAppearance(appearance)}
+                // Replace the annotations array so incremental writer sees newly appended annotation.
+                p.annotations=p.annotations.toMutableList().apply{add(ann)}
+            }
+            return
+        }
         editTransaction{
             val pdf=doc!!;val p=pdf.getPage(page)
             PDPageContentStream(pdf,p,PDPageContentStream.AppendMode.APPEND,true,true).use{cs->
@@ -679,6 +792,19 @@ class MainActivity : Activity() {
         refreshDraftPreview()
     }
     private fun addText(x:Float,y:Float){
+        if(annotationOnly){
+            val q=RectF(x,y,x+18f,y+18f)
+            textSheet("Přidat poznámku","",q,"Vložit"){value->
+                if(value.isBlank()){toast("Zadejte poznámku");return@textSheet}
+                annotationTransaction{
+                    val pdf=doc!!;val p=pdf.getPage(page);val a=pdfPoint(x,y)
+                    val ann=com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText()
+                    ann.rectangle=com.tom_roush.pdfbox.pdmodel.common.PDRectangle(a.x,a.y-18f,18f,18f)
+                    ann.contents=value;ann.isPrinted=true;ann.constructAppearances(pdf)
+                    p.annotations=p.annotations.toMutableList().apply{add(ann)}
+                }
+            };return
+        }
         val p=doc?.getPage(page)?:return
         if(p.rotation%360!=0){toast("Přidávání textu na otočené stránce zatím není podporované");return}
         region=null;signature=null;draft=TextDraft(x,y,x,y)
@@ -879,7 +1005,7 @@ class MainActivity : Activity() {
             };return true
         }
     }
-    override fun onDestroy(){doc?.close();originalFile?.delete();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
+    override fun onDestroy(){doc?.close();annotationFile?.delete();pendingUnlock?.delete();originalFile?.delete();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
 }
 
 
