@@ -58,6 +58,10 @@ class MainActivity : Activity() {
     private var offset=4f
     private var ink=Color.rgb(29,48,105)
     private var signDialog:android.app.Dialog?=null
+    private var signFooter:LinearLayout?=null
+    private var signSave:CheckBox?=null
+    private var signActions:LinearLayout?=null
+    private var signHint:TextView?=null
     private var textSelection:RectF?=null
     private var docName="Žádný dokument"
     private lateinit var documentTitle:TextView
@@ -194,7 +198,32 @@ class MainActivity : Activity() {
         }
     }
     private fun rotateScreen(){requestedOrientation=if(resources.configuration.orientation==Configuration.ORIENTATION_LANDSCAPE) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE}
-    override fun onConfigurationChanged(c:Configuration){super.onConfigurationChanged(c);canvasView.invalidate();signDialog?.window?.setLayout((resources.displayMetrics.widthPixels*.95).toInt(),WindowManager.LayoutParams.WRAP_CONTENT)}
+    override fun onConfigurationChanged(c:Configuration){
+        super.onConfigurationChanged(c);canvasView.invalidate()
+        canvasView.post{resizeSignatureDialog()}
+    }
+    private fun resizeSignatureDialog(){
+        val d=signDialog?:return
+        val landscape=resources.configuration.orientation==Configuration.ORIENTATION_LANDSCAPE
+        var availableWidth=resources.displayMetrics.widthPixels
+        var availableHeight=resources.displayMetrics.heightPixels
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            val metrics=windowManager.currentWindowMetrics
+            val bars=metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            availableWidth=metrics.bounds.width()-bars.left-bars.right
+            availableHeight=metrics.bounds.height()-bars.top-bars.bottom
+        }
+        val footer=signFooter?:return;val save=signSave?:return;val actions=signActions?:return
+        footer.orientation=if(landscape)LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        footer.gravity=Gravity.CENTER_VERTICAL
+        save.layoutParams=if(landscape)LinearLayout.LayoutParams(0,dp(52),1.25f) else LinearLayout.LayoutParams(-1,dp(46))
+        actions.layoutParams=if(landscape)LinearLayout.LayoutParams(0,dp(56),1f) else LinearLayout.LayoutParams(-1,dp(56))
+        signHint?.visibility=if(landscape)View.GONE else View.VISIBLE
+        val w=if(landscape)(availableWidth-dp(18)).coerceAtLeast(dp(240)) else (availableWidth-dp(24)).coerceAtLeast(dp(240))
+        val h=if(landscape)(availableHeight-dp(16)).coerceAtLeast(dp(180)) else min(dp(440),availableHeight-dp(24)).coerceAtLeast(dp(240))
+        d.window?.setLayout(w,h)
+        footer.requestLayout()
+    }
     private fun pick(){if(doc!=null && undo.isNotEmpty()){AlertDialog.Builder(this).setMessage("Otevřít jiný dokument? Neukládané změny mohou být ztraceny.").setNegativeButton("Zrušit",null).setPositiveButton("Otevřít"){_,_->openPicker()}.show()}else openPicker()}
     private fun openPicker(){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE)},100)}
     private fun saveAs(){startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_TITLE,"GenesisPDF-upraveno.pdf")},101)}
@@ -296,19 +325,32 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Vložit podpis").setItems(arrayOf("Nový podpis","Použít uložený podpis","Smazat uložený podpis")){_,i->when(i){0->drawSignature();1->setSignature(saved);2->{File(noBackupFilesDir,"signature.enc").delete();toast("Podpis odstraněn");drawSignature()}}}.show()
     }
     private fun drawSignature(){
-        val layout=col().apply{background=shape(surface,24);setPadding(dp(18),dp(16),dp(18),dp(16))}
-        val title=row();title.addView(label("Váš podpis").apply{textSize=22f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f));add(title,"Otočit"){rotateScreen()};layout.addView(title)
-        layout.addView(small("Podepište se prstem do bílé plochy.").apply{setPadding(0,0,0,dp(12))})
-        val pad=SignaturePad().apply{background=shape(Color.WHITE,12);clipToOutline=true};layout.addView(pad,LinearLayout.LayoutParams(-1,dp(160)))
-        val save=CheckBox(this).apply{text="Uložit podpis do telefonu";setTextColor(textFg);buttonTintList=android.content.res.ColorStateList.valueOf(purple);isChecked=false};layout.addView(save)
-        val d=android.app.Dialog(this);d.setContentView(layout);d.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        val r=row();weighted(r,button("Smazat"){pad.strokes.clear();pad.invalidate()});weighted(r,primary("Potvrdit"){
+        val originalOrientation=requestedOrientation
+        val layout=col().apply{background=shape(surface,24);setPadding(dp(16),dp(10),dp(16),dp(12))}
+        val title=row()
+        title.addView(label("Váš podpis").apply{textSize=21f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
+        add(title,"Otočit"){rotateScreen()};layout.addView(title,LinearLayout.LayoutParams(-1,dp(50)))
+        val hint=small("Podepište se prstem do bílé plochy.").apply{setPadding(0,0,0,dp(6))};layout.addView(hint)
+        // The pad is the only flexible-height child; controls cannot be compressed.
+        val pad=SignaturePad().apply{background=shape(Color.WHITE,12);clipToOutline=true}
+        layout.addView(pad,LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(4);bottomMargin=dp(5)})
+        val footer=col();val save=CheckBox(this).apply{
+            text="Uložit podpis do telefonu";setTextColor(textFg);textSize=13f;buttonTintList=android.content.res.ColorStateList.valueOf(purple);isChecked=false;maxLines=2
+        }
+        footer.addView(save,LinearLayout.LayoutParams(-1,dp(46)))
+        val d=android.app.Dialog(this);d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val r=row()
+        weighted(r,button("Smazat"){pad.clearInk()})
+        weighted(r,primary("Potvrdit"){
             val points=pad.strokes.filter{it.size>=2}.map{it.toList()};if(points.isEmpty()){toast("Nejdříve nakreslete podpis");return@primary}
             val norm=normalize(points);if(save.isChecked){try{saveSignature(norm)}catch(e:Exception){toast("Podpis nelze bezpečně uložit")}}
             setSignature(norm);d.dismiss()
-        });layout.addView(r)
-        signDialog=d;d.setOnDismissListener{signDialog=null;requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED}
-        d.show();d.window?.setLayout((resources.displayMetrics.widthPixels*.94).toInt(),WindowManager.LayoutParams.WRAP_CONTENT)
+        })
+        footer.addView(r,LinearLayout.LayoutParams(-1,dp(56)));layout.addView(footer,LinearLayout.LayoutParams(-1,-2))
+        d.setContentView(layout,ViewGroup.LayoutParams(-1,-1));d.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        signDialog=d;signFooter=footer;signSave=save;signActions=r;signHint=hint
+        d.setOnDismissListener{signDialog=null;signFooter=null;signSave=null;signActions=null;signHint=null;requestedOrientation=originalOrientation}
+        d.show();resizeSignatureDialog()
     }
     private fun normalize(strokes:List<List<PointF>>):List<List<PointF>>{
         val flat=strokes.flatten();val x=flat.minOf{it.x};val y=flat.minOf{it.y};val w=(flat.maxOf{it.x}-x).coerceAtLeast(.001f);val h=(flat.maxOf{it.y}-y).coerceAtLeast(.001f)
@@ -426,12 +468,33 @@ class MainActivity : Activity() {
         return DataInputStream(ByteArrayInputStream(cipher.doFinal(b.copyOfRange(12,b.size)))).use{i->List(i.readInt()){List(i.readInt()){PointF(i.readFloat(),i.readFloat())}}}
     }
     private inner class SignaturePad:View(this@MainActivity){
-        val strokes=mutableListOf<MutableList<PointF>>();private val paint=Paint(3).apply{color=Color.BLACK;strokeWidth=dp(3).toFloat();strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND;style=Paint.Style.STROKE}
-        private var unit=1f;override fun onSizeChanged(w:Int,h:Int,ow:Int,oh:Int){if(ow==0)unit=max(1,w).toFloat()}
-        override fun onDraw(c:Canvas){c.drawColor(Color.WHITE);val factor=min(width/unit,height/(strokes.flatten().maxOfOrNull{it.y}?:1f).coerceAtLeast(1f)).coerceAtLeast(.1f);for(line in strokes){val path=Path();line.forEachIndexed{i,p->if(i==0)path.moveTo(p.x*factor,p.y*factor)else path.lineTo(p.x*factor,p.y*factor)};c.drawPath(path,paint)}}
+        val strokes=mutableListOf<MutableList<PointF>>()
+        private val paint=Paint(3).apply{color=Color.BLACK;strokeWidth=dp(3).toFloat();strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND;style=Paint.Style.STROKE}
+        private var scale=1f;private var tx=0f;private var ty=0f
+        private var previousOrientation=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        fun clearInk(){strokes.clear();scale=1f;tx=0f;ty=0f;invalidate()}
+        override fun onSizeChanged(w:Int,h:Int,ow:Int,oh:Int){
+            if(w<=0||h<=0)return
+            val all=strokes.flatten()
+            if(all.isEmpty()){scale=1f;tx=0f;ty=0f;return}
+            val l=all.minOf{it.x};val r=all.maxOf{it.x};val t=all.minOf{it.y};val b=all.maxOf{it.y}
+            val margin=dp(5).toFloat();val availableW=(w-2*margin).coerceAtLeast(1f);val availableH=(h-2*margin).coerceAtLeast(1f)
+            scale=min(1f,min(availableW/(r-l).coerceAtLeast(1f),availableH/(b-t).coerceAtLeast(1f)))
+            tx=margin-l*scale;ty=margin-t*scale
+            invalidate()
+        }
+        override fun onDraw(c:Canvas){
+            c.drawColor(Color.WHITE)
+            for(line in strokes){val path=Path();line.forEachIndexed{i,p->val x=p.x*scale+tx;val y=p.y*scale+ty;if(i==0)path.moveTo(x,y)else path.lineTo(x,y)};c.drawPath(path,paint)}
+        }
         override fun onTouchEvent(e:MotionEvent):Boolean{
-            val factor=min(width/unit,height/(strokes.flatten().maxOfOrNull{it.y}?:1f).coerceAtLeast(1f)).coerceAtLeast(.1f)
-            when(e.actionMasked){MotionEvent.ACTION_DOWN->{strokes.add(mutableListOf(PointF(e.x/factor,e.y/factor)));requestedOrientation=if(resources.configuration.orientation==Configuration.ORIENTATION_LANDSCAPE)ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT};MotionEvent.ACTION_MOVE,MotionEvent.ACTION_UP->{strokes.lastOrNull()?.add(PointF(e.x/factor,e.y/factor));if(e.actionMasked==MotionEvent.ACTION_UP)requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED};MotionEvent.ACTION_CANCEL->requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED}
+            val p=PointF((e.x.coerceIn(0f,width.toFloat())-tx)/scale,(e.y.coerceIn(0f,height.toFloat())-ty)/scale)
+            when(e.actionMasked){
+                MotionEvent.ACTION_DOWN->{previousOrientation=requestedOrientation;strokes.add(mutableListOf(p));requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_LOCKED}
+                MotionEvent.ACTION_MOVE->{strokes.lastOrNull()?.add(p)}
+                MotionEvent.ACTION_UP->{strokes.lastOrNull()?.add(p);requestedOrientation=previousOrientation}
+                MotionEvent.ACTION_CANCEL->{requestedOrientation=previousOrientation}
+            }
             invalidate();return true
         }
     }
