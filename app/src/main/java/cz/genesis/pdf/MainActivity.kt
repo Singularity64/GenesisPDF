@@ -43,6 +43,10 @@ class MainActivity : Activity() {
     private val textFg=Color.rgb(241,238,250)
     private val dark=Color.rgb(17,16,25)
     private var doc:PDDocument?=null
+    private var originalFile:File?=null
+    private var sourcePreview=true
+    private var readOnly=false
+    private var pageError:String?=null
     private var page=0
     private var mode="view"
     private var bmp:Bitmap?=null
@@ -173,6 +177,24 @@ class MainActivity : Activity() {
             info.visibility=if(typingDraft)View.GONE else View.VISIBLE
             v.setPadding(dp(12)+bars.left,dp(5)+bars.top,dp(12)+bars.right,dp(5)+max(bars.bottom,ime.bottom));insets
         }
+        if(state==null)receivePdf(intent)
+    }
+    override fun onNewIntent(incoming:Intent){
+        super.onNewIntent(incoming);setIntent(incoming);receivePdf(incoming)
+    }
+    private fun receivePdf(incoming:Intent){
+        val uri=when(incoming.action){
+            Intent.ACTION_VIEW->incoming.data
+            Intent.ACTION_SEND->{
+                @Suppress("DEPRECATION")
+                (incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: incoming.clipData?.getItemAt(0)?.uri)
+            }
+            else->null
+        }?:return
+        if(doc!=null&&(undo.isNotEmpty()||panel.visibility==View.VISIBLE)){
+            AlertDialog.Builder(this).setMessage("Otevřít jiný dokument? Neukládané změny mohou být ztraceny.")
+                .setNegativeButton("Zrušit",null).setPositiveButton("Otevřít"){_,_->openPdf(uri)}.show()
+        }else openPdf(uri)
     }
     private fun vMenu(anchor:View){
         PopupMenu(this,anchor).apply{
@@ -239,12 +261,12 @@ class MainActivity : Activity() {
         d.window?.setLayout(w,h)
         footer.requestLayout()
     }
-    private fun pick(){if(doc!=null && undo.isNotEmpty()){AlertDialog.Builder(this).setMessage("Otevřít jiný dokument? Neukládané změny mohou být ztraceny.").setNegativeButton("Zrušit",null).setPositiveButton("Otevřít"){_,_->openPicker()}.show()}else openPicker()}
+    private fun pick(){if(doc!=null && (undo.isNotEmpty()||panel.visibility==View.VISIBLE)){AlertDialog.Builder(this).setMessage("Otevřít jiný dokument? Neukládané změny mohou být ztraceny.").setNegativeButton("Zrušit",null).setPositiveButton("Otevřít"){_,_->openPicker()}.show()}else openPicker()}
     private fun openPicker(){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE)},100)}
     private fun exportName():String {
         val safe=docName.substringAfterLast('/').substringAfterLast('\\').filter{it.code>=32&&it!=':'}.take(120).trim()
         val stem=if(safe.endsWith(".pdf",ignoreCase=true))safe.dropLast(4) else safe
-        return (stem.ifBlank{"Dokument"})+"-upraveno.pdf"
+        return (stem.ifBlank{"Dokument"})+(if(readOnly) ".pdf" else "-upraveno.pdf")
     }
     private fun finishPendingEdit():Boolean {
         if(panel.visibility!=View.VISIBLE)return true
@@ -267,7 +289,7 @@ class MainActivity : Activity() {
             val dir=File(root,java.util.UUID.randomUUID().toString());if(!dir.mkdir())error("Nelze připravit dokument")
             val file=File(dir,exportName())
             try{
-                pdf.save(file)
+                if(readOnly) originalFile!!.copyTo(file,overwrite=true) else pdf.save(file)
                 val uri=androidx.core.content.FileProvider.getUriForFile(this,packageName+".share",file)
                 val send=Intent(Intent.ACTION_SEND).apply{
                     type="application/pdf"
@@ -279,44 +301,104 @@ class MainActivity : Activity() {
             }catch(e:Exception){dir.deleteRecursively();throw e}
         }catch(e:Exception){toast("Sdílení se nezdařilo: "+(e.localizedMessage?: "neznámá chyba"))}
     }
+    private fun openPdf(uri:Uri){
+        var file:File?=null
+        var next:PDDocument?=null
+        try{
+            info.text="Načítám PDF…"
+            val source=File.createTempFile("source-",".pdf",cacheDir);file=source
+            val input=contentResolver.openInputStream(uri)?:error("Soubor nelze číst")
+            input.use{i->source.outputStream().use{i.copyTo(it)}}
+            val opened=PDDocument.load(source);next=opened
+            if(opened.numberOfPages==0)error("Prázdný dokument")
+            val protectedDoc=opened.isEncrypted||!opened.currentAccessPermission.canModify()
+            val name=try{contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0) else null}?: "Dokument.pdf"}catch(_:Exception){"Dokument.pdf"}
+            doc?.close();originalFile?.delete()
+            doc=opened;originalFile=source;next=null;file=null
+            sourcePreview=true;readOnly=protectedDoc;mode="view";pageError=null
+            docName=name;documentTitle.text=docName;empty.visibility=View.GONE
+            undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear()
+            page=0;show(0)
+        }catch(e:Exception){
+            try{next?.close()}catch(_:Exception){}
+            file?.delete()
+            val message=if(e is com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException) "PDF vyžaduje heslo." else "PDF nelze otevřít: "+(e.localizedMessage?: "neznámá chyba")
+            info.text=message;toast(message)
+        }
+    }
     override fun onActivityResult(req:Int,result:Int,data:Intent?){
         super.onActivityResult(req,result,data);if(result!=RESULT_OK)return
         val uri=data?.data?:return
-        try{
-            if(req==100){
-                val file=File.createTempFile("source-",".pdf",cacheDir);contentResolver.openInputStream(uri)!!.use{i->file.outputStream().use{i.copyTo(it)}}
-                val next=PDDocument.load(file);if(next.numberOfPages==0){next.close();error("Prázdný dokument")}
-                doc?.close();doc=next;docName=try{contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0) else null}?:"Dokument.pdf"}catch(_:Exception){"Dokument.pdf"};documentTitle.text=docName;empty.visibility=View.GONE;undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear();page=0;show(0)
-            }else if(req==101){
-                val pdf=doc?:return;val out=File(cacheDir,"export.pdf");pdf.save(out);contentResolver.openOutputStream(uri,"wt")!!.use{o->out.inputStream().use{it.copyTo(o)}};out.delete();toast("PDF uloženo")
-            }
-        }catch(e:Exception){toast("Chyba: "+e.localizedMessage)}
+        if(req==100){openPdf(uri);return}
+        if(req==101){
+            val pdf=doc?:return
+            var temporary:File?=null
+            try{
+                val out=if(readOnly) originalFile!! else File.createTempFile("export-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
+                (contentResolver.openOutputStream(uri,"wt")?:error("Nelze zapisovat")).use{o->out.inputStream().use{it.copyTo(o)}}
+                toast("PDF uloženo")
+            }catch(e:Exception){toast("Uložení selhalo: "+(e.localizedMessage?: "neznámá chyba"))}
+            finally{temporary?.delete()}
+        }
     }
     private fun snapshot():File{val f=File.createTempFile("state-",".pdf",cacheDir);doc!!.save(f);return f}
     private fun editTransaction(operation:()->Unit){
+        if(readOnly){toast("Chráněné PDF – pouze čtení");return}
+        sourcePreview=false
         val old=try{snapshot()}catch(e:Exception){toast("Nelze uložit stav");return}
         try{operation();undo.add(old);while(undo.size>8)undo.removeAt(0).delete();redo.forEach{it.delete()};redo.clear();show(page)}
         catch(e:Exception){doc?.close();doc=PDDocument.load(old);old.delete();show(page);toast(e.localizedMessage?:"Úprava selhala")}
     }
-    private fun history(from:MutableList<File>,to:MutableList<File>){if(from.isEmpty()||doc==null)return;try{val current=snapshot();val prior=from.removeAt(from.lastIndex);val restored=PDDocument.load(prior);doc?.close();doc=restored;to.add(current);prior.delete();show(page.coerceAtMost(restored.numberOfPages-1))}catch(e:Exception){toast("Změnu nelze obnovit")}}
+    private fun history(from:MutableList<File>,to:MutableList<File>){if(from.isEmpty()||doc==null||readOnly)return;sourcePreview=false;try{val current=snapshot();val prior=from.removeAt(from.lastIndex);val restored=PDDocument.load(prior);doc?.close();doc=restored;to.add(current);prior.delete();show(page.coerceAtMost(restored.numberOfPages-1))}catch(e:Exception){toast("Změnu nelze obnovit")}}
     private fun updateInfo(){
         pageCount.text=if(doc==null)"—" else "${page+1} / ${doc!!.numberOfPages}"
-        info.text=if(doc==null)"Otevřete PDF" else when(mode){"sign"->"Klepněte na místo podpisu";"add"->"Klepněte na místo pro text";"edit"->"Klepněte na text, který chcete upravit";"erase"->"Klepněte na text k odstranění";else->"Dvěma prsty přiblížíte dokument"}
+        info.text=pageError?:if(doc==null)"Otevřete PDF" else if(readOnly)"Chráněné PDF • pouze čtení" else when(mode){"sign"->"Klepněte na místo podpisu";"add"->"Klepněte na místo pro text";"edit"->"Klepněte na text, který chcete upravit";"erase"->"Klepněte na text k odstranění";else->"Dvěma prsty přiblížíte dokument"}
         refreshTools()
     }
     private fun hideKeyboard(){
         (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(panel.windowToken,0)
     }
     private fun resetSelection(){region=null;signature=null;textSelection=null;draft=null;draftSizeLabel=null;draftSizeSeek=null;draftStatus=null;if(panel.isShown)hideKeyboard();panel.removeAllViews();panel.visibility=View.GONE;navigation.visibility=View.VISIBLE;canvasView.invalidate()}
-    private fun selectMode(m:String){mode=m;resetSelection();updateInfo()}
+    private fun selectMode(m:String){
+        if(readOnly&&m!="view"){toast("Chráněné PDF – úpravy nejsou dostupné");return}
+        mode=m;resetSelection();updateInfo()
+    }
+    private fun nativeBitmap(file:File,index:Int):Bitmap{
+        val fd=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer=try{PdfRenderer(fd)}catch(e:Exception){fd.close();throw e}
+        renderer.use{r->r.openPage(index).use{p0->
+            val scale=min(1800f/p0.width,2400f/p0.height).coerceAtMost(2.5f)
+            val b=Bitmap.createBitmap(max(1,(p0.width*scale).toInt()),max(1,(p0.height*scale).toInt()),Bitmap.Config.ARGB_8888)
+            try{
+                b.eraseColor(Color.WHITE)
+                p0.render(b,null,Matrix().apply{setScale(b.width.toFloat()/p0.width,b.height.toFloat()/p0.height)},PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                return b
+            }catch(e:Exception){b.recycle();throw e}
+        }}
+    }
+    private fun renderBitmap(pdf:PDDocument,index:Int):Bitmap{
+        var temporary:File?=null
+        try{
+            val f=if(sourcePreview) originalFile!! else File.createTempFile("preview-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
+            return nativeBitmap(f,index)
+        }catch(e:Exception){
+            android.util.Log.w("GenesisPDF","Native preview unavailable, using PDFBox renderer",e)
+            val scale=min(1800f/pw,2400f/ph).coerceIn(.05f,2.5f)
+            return com.tom_roush.pdfbox.rendering.PDFRenderer(pdf).renderImage(index,scale,com.tom_roush.pdfbox.rendering.ImageType.RGB)
+        }finally{temporary?.delete()}
+    }
     private fun show(index:Int){
         val pdf=doc?:return;if(index !in 0 until pdf.numberOfPages)return
-        page=index;resetSelection();canvasView.resetZoom()
+        page=index;pageError=null;resetSelection();canvasView.resetZoom()
+        entries=emptyList();bmp?.recycle();bmp=null
+        updateInfo();canvasView.invalidate()
         try{
             val p=pdf.getPage(page);val crop=p.cropBox;val rotated=p.rotation%180!=0
             pw=if(rotated)crop.height else crop.width;ph=if(rotated)crop.width else crop.height
+            bmp=renderBitmap(pdf,index)
+            canvasView.invalidate()
             val list=mutableListOf<Entry>()
-            if(p.rotation%360==0){
+            if(!readOnly&&p.rotation%360==0)try{
                 val stripper=object:PDFTextStripper(){
                     private var depth=0
                     private var rootOrdinal=-1
@@ -373,15 +455,16 @@ class MainActivity : Activity() {
                         list.add(Entry(text.trim(),f.xDirAdj,f.yDirAdj,(l.xDirAdj+l.widthDirAdj-f.xDirAdj).coerceAtLeast(1f),f.heightDir.coerceAtLeast(5f),f.fontSizeInPt,try{f.font.name?:"Roboto"}catch(_:Exception){"Roboto"},refs,refs.size==positions.size))
                     }
                 };stripper.startPage=index+1;stripper.endPage=index+1;stripper.getText(pdf)
-            };entries=list
-            val f=File(cacheDir,"preview.pdf");pdf.save(f)
-            PdfRenderer(ParcelFileDescriptor.open(f,ParcelFileDescriptor.MODE_READ_ONLY)).use{r->r.openPage(index).use{p0->
-                val scale=min(1800f/p0.width,2400f/p0.height).coerceAtMost(2.5f)
-                val b=Bitmap.createBitmap(max(1,(p0.width*scale).toInt()),max(1,(p0.height*scale).toInt()),Bitmap.Config.ARGB_8888)
-                b.eraseColor(Color.WHITE);p0.render(b,null,Matrix().apply{setScale(b.width.toFloat()/p0.width,b.height.toFloat()/p0.height)},PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);bmp?.recycle();bmp=b
-            }}
+            }catch(e:Exception){
+                list.clear()
+                android.util.Log.w("GenesisPDF","Text detection failed; page remains visible",e)
+            }
+            entries=list
             updateInfo();canvasView.invalidate()
-        }catch(e:Exception){toast("Zobrazení selhalo: "+e.localizedMessage)}
+        }catch(e:Exception){
+            pageError="Stránku nelze zobrazit: "+(e.localizedMessage?: "neznámá chyba")
+            updateInfo();canvasView.invalidate();toast(pageError!!)
+        }
     }
     private fun pdfPoint(x:Float,y:Float):PointF{
         val p=doc!!.getPage(page);val b=p.cropBox
@@ -796,6 +879,7 @@ class MainActivity : Activity() {
             };return true
         }
     }
-    override fun onDestroy(){doc?.close();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
+    override fun onDestroy(){doc?.close();originalFile?.delete();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
 }
+
 
