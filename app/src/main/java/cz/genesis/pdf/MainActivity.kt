@@ -87,6 +87,7 @@ class MainActivity : Activity() {
         panel=col().apply{visibility=View.GONE;setPadding(dp(7),dp(5),dp(7),dp(5))};root.addView(panel)
         val nav=row();add(nav,"◀"){show(page-1)};nav.addView(label("Stránky").apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(0,-2,1f));add(nav,"▶"){show(page+1)};root.addView(nav)
         setContentView(root)
+        if(android.os.Build.VERSION.SDK_INT>=35) root.setOnApplyWindowInsetsListener { v, insets -> val bars=insets.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(8)+bars.left,dp(5)+bars.top,dp(8)+bars.right,dp(5)+bars.bottom);insets }
     }
     private fun rotateScreen(){requestedOrientation=if(resources.configuration.orientation==Configuration.ORIENTATION_LANDSCAPE) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE}
     override fun onConfigurationChanged(c:Configuration){super.onConfigurationChanged(c);canvasView.invalidate();signDialog?.window?.setLayout((resources.displayMetrics.widthPixels*.95).toInt(),WindowManager.LayoutParams.WRAP_CONTENT)}
@@ -98,7 +99,7 @@ class MainActivity : Activity() {
         val uri=data?.data?:return
         try{
             if(req==100){
-                val file=File(cacheDir,"source.pdf");contentResolver.openInputStream(uri)!!.use{i->file.outputStream().use{i.copyTo(it)}}
+                val file=File.createTempFile("source-",".pdf",cacheDir);contentResolver.openInputStream(uri)!!.use{i->file.outputStream().use{i.copyTo(it)}}
                 val next=PDDocument.load(file);if(next.numberOfPages==0){next.close();error("Prázdný dokument")}
                 doc?.close();doc=next;undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear();page=0;show(0)
             }else if(req==101){
@@ -310,8 +311,8 @@ class MainActivity : Activity() {
             when(e.actionMasked){
                 MotionEvent.ACTION_DOWN->{downX=e.x;downY=e.y;lastX=e.x;lastY=e.y;moved=false;pinched=false;dragging=mode=="sign"&&signature==null&&region?.contains(p.x,p.y)==true}
                 MotionEvent.ACTION_POINTER_DOWN->{pinched=true;dragging=false}
-                MotionEvent.ACTION_MOVE->{if(!scaler.isInProgress&&!pinched){if(hypot(e.x-downX,e.y-downY)>dp(6))moved=true;if(moved){if(dragging){val r=region!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;r.offset(dx.coerceIn(-r.left,pw-r.right),dy.coerceIn(-r.top,ph-r.bottom));baseline=r.bottom;detected=false}else if(zoom>1){panX+=e.x-lastX;panY+=e.y-lastY};invalidate()}};lastX=e.x;lastY=e.y}
-                MotionEvent.ACTION_UP->{if(pinched)return true;if(moved&&dragging){val r=region!!;val line=findLine(r.centerX(),r.bottom);if(line!=null&&abs(line.top-r.bottom)<12){r.offset(0f,line.top-r.bottom);baseline=r.bottom;detected=true};showSelection()}else if(!moved&&bounds.contains(e.x,e.y)){when(mode){"sign"->{if(region?.contains(p.x,p.y)==true&&signature==null)chooseOrDraw() else if(signature==null)chooseSign(p.x,p.y)};"add"->addText(p.x,p.y);"edit"->editText(p.x,p.y,false);"erase"->editText(p.x,p.y,true)}}}
+                MotionEvent.ACTION_MOVE->{if(!scaler.isInProgress&&!pinched){if(hypot(e.x-downX,e.y-downY)>dp(6))moved=true;if(moved){if(dragging){val r=region!!;val dx=(e.x-lastX)/bounds.width()*pw;val dy=(e.y-lastY)/bounds.height()*ph;r.offset(dx.coerceIn(-r.left,pw-r.right),dy.coerceIn(-r.top,ph-r.bottom));this@MainActivity.baseline=r.bottom;detected=false}else if(zoom>1){panX+=e.x-lastX;panY+=e.y-lastY};invalidate()}};lastX=e.x;lastY=e.y}
+                MotionEvent.ACTION_UP->{if(pinched)return true;if(moved&&dragging){val r=region!!;val line=findLine(r.centerX(),r.bottom);if(line!=null&&abs(line.top-r.bottom)<12){r.offset(0f,line.top-r.bottom);this@MainActivity.baseline=r.bottom;detected=true};showSelection()}else if(!moved&&bounds.contains(e.x,e.y)){when(mode){"sign"->{if(region?.contains(p.x,p.y)==true&&signature==null)chooseOrDraw() else if(signature==null)chooseSign(p.x,p.y)};"add"->addText(p.x,p.y);"edit"->editText(p.x,p.y,false);"erase"->editText(p.x,p.y,true)}}}
             };return true
         }
     }
