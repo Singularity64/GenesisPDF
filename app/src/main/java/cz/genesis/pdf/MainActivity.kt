@@ -50,6 +50,8 @@ class MainActivity : Activity() {
     private var annotationFile:File?=null
     private var accessPassword=""
     private var pendingUnlock:File?=null
+    private var pendingExport:File?=null
+    private var pendingExportName:String?=null
     private var pageError:String?=null
     private var page=0
     private var mode="view"
@@ -181,7 +183,17 @@ class MainActivity : Activity() {
             info.visibility=if(typingDraft)View.GONE else View.VISIBLE
             v.setPadding(dp(12)+bars.left,dp(5)+bars.top,dp(12)+bars.right,dp(5)+max(bars.bottom,ime.bottom));insets
         }
+        state?.getString("pendingExportPath")?.let{path->
+            val f=File(path)
+            if(f.parentFile==cacheDir&&f.name.startsWith("save-stage-")&&f.isFile){
+                pendingExport=f;pendingExportName=state.getString("pendingExportName")
+            }
+        }
         if(state==null)receivePdf(intent)
+    }
+    override fun onSaveInstanceState(out:Bundle){
+        super.onSaveInstanceState(out)
+        pendingExport?.let{out.putString("pendingExportPath",it.absolutePath);out.putString("pendingExportName",pendingExportName)}
     }
     override fun onNewIntent(incoming:Intent){
         super.onNewIntent(incoming);setIntent(incoming);receivePdf(incoming)
@@ -207,7 +219,7 @@ class MainActivity : Activity() {
                 "Přizpůsobit stránce"->{canvasView.resetZoom();canvasView.invalidate()}
                 "Otočit obrazovku"->rotateScreen()
                 "Otevřít PDF"->pick()
-                "Uložit jako"->if(doc!=null)saveAs()
+                "Uložit jako"->saveAs()
                 "Sdílet PDF"->sharePdf()
                 "Odemknout pro úpravy"->unlockForEditing()
             };true};show()
@@ -279,8 +291,119 @@ class MainActivity : Activity() {
         return false
     }
     private fun saveAs(){
-        if(doc==null||!finishPendingEdit())return
-        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_TITLE,exportName())},101)
+        if(doc==null){toast("Nejdříve otevřete PDF");return}
+        if(pendingExport!=null){toast("Dokončete aktuální ukládání");return}
+        if(panel.visibility==View.VISIBLE){
+            AlertDialog.Builder(this).setTitle("Rozpracovaná úprava")
+                .setMessage("Podpis nebo text ještě není potvrzený. Můžete se vrátit k úpravě, nebo uložit PDF pouze s potvrzenými změnami.")
+                .setNegativeButton("Zpět k úpravě",null)
+                .setPositiveButton("Uložit potvrzené"){_,_->showSaveDialog()}.show()
+        }else showSaveDialog()
+    }
+    private fun showSaveDialog(){
+        val nameInput=EditText(this).apply{
+            setSingleLine(true);setText(exportName());setSelection(text.length);hint="Název souboru"
+            inputType=android.text.InputType.TYPE_CLASS_TEXT
+        }
+        val fields=col().apply{
+            setPadding(dp(20),dp(10),dp(20),dp(4));addView(nameInput,LinearLayout.LayoutParams(-1,-2))
+            addView(small("Výchozí složka: Stažené soubory / GenesisPDF").apply{setPadding(0,dp(9),0,0)})
+        }
+        val d=AlertDialog.Builder(this).setTitle("Uložit PDF jako").setView(fields)
+            .setNegativeButton("Zrušit",null).setNeutralButton("Vybrat složku",null)
+            .setPositiveButton("Uložit",null).create()
+        fun beginSave(direct:Boolean){
+            val name=nameInput.text.toString().trim().map{ch->if(ch.code<32||ch in listOf('\\','/',':','*','?','"','<','>','|'))'_' else ch}.joinToString("").take(115)
+            if(name.isBlank()||name=="."||name==".."||name.equals(".pdf",true)){nameInput.error="Zadejte název PDF";return}
+            val finalName=if(name.endsWith(".pdf",true))name else "$name.pdf"
+            val stage=try{stageExport()}catch(e:Exception){showSaveError(e);return}
+            pendingExport=stage;pendingExportName=finalName;d.dismiss()
+            if(direct&&android.os.Build.VERSION.SDK_INT>=29)saveToDownloads() else launchSavePicker()
+        }
+        d.show()
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{beginSave(true)}
+        d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener{beginSave(false)}
+    }
+    private fun stageExport():File{
+        val pdf=doc?:error("Nejdříve otevřete PDF")
+        val f=File.createTempFile("save-stage-",".pdf",cacheDir)
+        try{
+            if(readOnly||sourcePreview){
+                val source=annotationFile?:originalFile?:error("Původní PDF není dostupné")
+                source.copyTo(f,overwrite=true)
+                if(f.length()!=source.length())error("Kopie není úplná")
+            }else{
+                pdf.save(f)
+                PDDocument.load(f).use{check->if(check.numberOfPages!=pdf.numberOfPages)error("Nesouhlasí počet stran")}
+            }
+            if(f.length()<5)error("Výsledné PDF je prázdné")
+            val header=ByteArray(min(1024L,f.length()).toInt())
+            f.inputStream().use{it.read(header)}
+            if(!String(header,Charsets.ISO_8859_1).contains("%PDF-"))error("Výsledný soubor není PDF")
+            return f
+        }catch(e:Exception){f.delete();throw e}
+    }
+    private fun launchSavePicker(){
+        val name=pendingExportName?:return
+        try{
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+                type="application/pdf";addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                putExtra(Intent.EXTRA_TITLE,name)
+            },101)
+        }catch(e:Exception){clearPendingExport();showSaveError(e)}
+    }
+    private fun writeExport(uri:Uri,stage:File){
+        val output=try{contentResolver.openOutputStream(uri,"wt")}
+            catch(e:Exception){contentResolver.openOutputStream(uri,"w")}
+            ?:error("Úložiště neumožňuje zápis")
+        val expected=stage.length()
+        val written=output.use{o->val n=stage.inputStream().use{i->i.copyTo(o)};o.flush();n}
+        if(written!=expected)error("Zápis není úplný")
+    }
+    private fun saveToDownloads(){
+        val stage=pendingExport?:return
+        val name=pendingExportName?:return
+        if(android.os.Build.VERSION.SDK_INT<29){launchSavePicker();return}
+        var uri:Uri?=null
+        try{
+            val values=android.content.ContentValues().apply{
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/pdf")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/GenesisPDF")
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+            }
+            val dest=contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values)
+                ?:error("Nelze vytvořit soubor ve Stažených")
+            uri=dest
+            writeExport(dest,stage)
+            val publish=android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)}
+            if(contentResolver.update(dest,publish,null,null)<=0)error("Nelze dokončit uložení")
+            clearPendingExport();confirmSaved(dest,name,true)
+        }catch(e:Exception){
+            uri?.let{try{contentResolver.delete(it,null,null)}catch(_:Exception){}}
+            // Keep the staged PDF so the user can choose another provider if Downloads failed.
+            AlertDialog.Builder(this).setTitle("Uložení do Stažených selhalo")
+                .setMessage(e.localizedMessage?:"Neznámá chyba")
+                .setNegativeButton("Zrušit"){_,_->clearPendingExport()}
+                .setPositiveButton("Vybrat složku"){_,_->launchSavePicker()}
+                .setOnCancelListener{clearPendingExport()}.show()
+        }
+    }
+    private fun clearPendingExport(){pendingExport?.delete();pendingExport=null;pendingExportName=null}
+    private fun showSaveError(e:Exception){
+        AlertDialog.Builder(this).setTitle("PDF se nepodařilo uložit")
+            .setMessage(e.localizedMessage?:"Neznámá chyba").setPositiveButton("OK",null).show()
+    }
+    private fun confirmSaved(uri:Uri,fallbackName:String,downloads:Boolean){
+        val actual=try{contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0) else null}?:fallbackName}catch(_:Exception){fallbackName}
+        val location=if(downloads)"Stažené soubory / GenesisPDF" else "Vybrané umístění"
+        AlertDialog.Builder(this).setTitle("PDF uloženo").setMessage("$actual\n$location")
+            .setNegativeButton("Hotovo",null)
+            .setPositiveButton("Otevřít"){_,_->
+                try{startActivity(Intent(Intent.ACTION_VIEW).apply{setDataAndType(uri,"application/pdf");addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)})}
+                catch(_:Exception){toast("PDF najdete ve zvoleném umístění")}
+            }.show()
     }
     private fun sharePdf(){
         val pdf=doc?:run{toast("Nejdříve otevřete PDF");return}
@@ -369,19 +492,18 @@ class MainActivity : Activity() {
         },{})
     }
     override fun onActivityResult(req:Int,result:Int,data:Intent?){
-        super.onActivityResult(req,result,data);if(result!=RESULT_OK)return
-        val uri=data?.data?:return
-        if(req==100){openPdf(uri);return}
+        super.onActivityResult(req,result,data)
         if(req==101){
-            val pdf=doc?:return
-            var temporary:File?=null
-            try{
-                val out=if(readOnly) (annotationFile?:originalFile!!) else File.createTempFile("export-",".pdf",cacheDir).also{temporary=it;pdf.save(it)}
-                (contentResolver.openOutputStream(uri,"wt")?:error("Nelze zapisovat")).use{o->out.inputStream().use{it.copyTo(o)}}
-                toast("PDF uloženo")
-            }catch(e:Exception){toast("Uložení selhalo: "+(e.localizedMessage?: "neznámá chyba"))}
-            finally{temporary?.delete()}
+            val stage=pendingExport
+            val uri=data?.data
+            if(result!=RESULT_OK||uri==null){clearPendingExport();return}
+            if(stage==null||!stage.isFile){showSaveError(IOException("Připravená kopie už není dostupná. Otevřete PDF a zkuste uložit znovu."));return}
+            val name=pendingExportName?:stage.name
+            try{writeExport(uri,stage);clearPendingExport();confirmSaved(uri,name,false)}
+            catch(e:Exception){clearPendingExport();showSaveError(e)}
+            return
         }
+        if(req==100&&result==RESULT_OK)data?.data?.let{openPdf(it)}
     }
     private fun snapshot():File{
         val f=File.createTempFile("state-",".pdf",cacheDir)
@@ -1005,7 +1127,7 @@ class MainActivity : Activity() {
             };return true
         }
     }
-    override fun onDestroy(){doc?.close();annotationFile?.delete();pendingUnlock?.delete();originalFile?.delete();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
+    override fun onDestroy(){if(isFinishing)clearPendingExport();doc?.close();annotationFile?.delete();pendingUnlock?.delete();originalFile?.delete();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
 }
 
 
