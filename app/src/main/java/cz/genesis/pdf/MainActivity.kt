@@ -36,8 +36,12 @@ import android.security.keystore.KeyProperties
 import kotlin.math.*
 
 class MainActivity : Activity() {
-    private val purple=Color.rgb(125,82,220)
-    private val dark=Color.rgb(22,20,30)
+    private val purple=Color.rgb(149,112,250)
+    private val accent=Color.rgb(109,79,224)
+    private val surface=Color.rgb(29,27,42)
+    private val subtle=Color.rgb(161,157,181)
+    private val foreground=Color.rgb(241,238,250)
+    private val dark=Color.rgb(17,16,25)
     private var doc:PDDocument?=null
     private var page=0
     private var mode="view"
@@ -53,7 +57,14 @@ class MainActivity : Activity() {
     private var signSize=100
     private var offset=4f
     private var ink=Color.rgb(29,48,105)
-    private var signDialog:AlertDialog?=null
+    private var signDialog:android.app.Dialog?=null
+    private var textSelection:RectF?=null
+    private var docName="Žádný dokument"
+    private lateinit var documentTitle:TextView
+    private lateinit var pageCount:TextView
+    private lateinit var navigation:LinearLayout
+    private lateinit var empty:LinearLayout
+    private val toolTiles=mutableMapOf<String,LinearLayout>()
     private lateinit var canvasView:PageView
     private lateinit var info:TextView
     private lateinit var panel:LinearLayout
@@ -64,30 +75,123 @@ class MainActivity : Activity() {
 
     private fun dp(v:Int)=(v*resources.displayMetrics.density).roundToInt()
     private fun toast(t:String)=Toast.makeText(this,t,Toast.LENGTH_LONG).show()
-    private fun button(t:String, action:()->Unit)=Button(this).apply{
-        text=t;isAllCaps=false;textSize=14f;setTextColor(Color.WHITE)
-        minHeight=dp(44);minimumHeight=dp(44);setPadding(dp(10),0,dp(10),0)
-        background=GradientDrawable().apply{setColor(Color.rgb(53,45,73));cornerRadius=dp(10).toFloat()}
-        setOnClickListener{action()}
+    private fun shape(color:Int,radius:Int=12,stroke:Int=0)=GradientDrawable().apply{
+        setColor(color);cornerRadius=dp(radius).toFloat();if(stroke!=0)setStroke(dp(1),stroke)
     }
+    private fun button(t:String, action:()->Unit)=Button(this).apply{
+        text=t;isAllCaps=false;textSize=14f;setTextColor(foreground);setTypeface(null,Typeface.BOLD)
+        minHeight=dp(44);minimumHeight=dp(44);minimumWidth=0;minWidth=0;setPadding(dp(13),0,dp(13),0)
+        background=shape(surface,13);setOnClickListener{action()}
+    }
+    private fun primary(t:String, action:()->Unit)=button(t,action).apply{background=shape(accent,13);setTextColor(Color.WHITE)}
     private fun row()=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
     private fun col()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
-    private fun label(t:String)=TextView(this).apply{text=t;setTextColor(Color.WHITE);textSize=14f}
-    private fun add(r:LinearLayout,t:String,action:()->Unit){r.addView(button(t,action),LinearLayout.LayoutParams(-2,dp(46)).apply{setMargins(dp(3),dp(3),dp(3),dp(3))})}
-    private fun strip(parent:LinearLayout,r:LinearLayout){parent.addView(HorizontalScrollView(this).apply{isHorizontalScrollBarEnabled=false;addView(r)})}
+    private fun label(t:String)=TextView(this).apply{text=t;setTextColor(foreground);textSize=14f}
+    private fun small(t:String)=label(t).apply{textSize=12f;setTextColor(subtle)}
+    private fun add(r:LinearLayout,t:String,action:()->Unit){r.addView(button(t,action),LinearLayout.LayoutParams(-2,dp(44)).apply{setMargins(dp(3),dp(3),dp(3),dp(3))})}
+    private fun weighted(r:LinearLayout,v:View){r.addView(v,LinearLayout.LayoutParams(0,dp(46),1f).apply{setMargins(dp(3),dp(4),dp(3),dp(2))})}
+    private fun iconAction(name:String,description:String,action:()->Unit)=IconView(name).apply{
+        contentDescription=description;tooltipText=description;isClickable=true;isFocusable=true;background=shape(surface,12);setOnClickListener{action()}
+    }
+    private fun putIcon(r:LinearLayout,name:String,description:String,action:()->Unit){r.addView(iconAction(name,description,action),LinearLayout.LayoutParams(dp(42),dp(42)).apply{setMargins(dp(3),0,dp(3),0)})}
+    private fun tool(id:String,name:String,caption:String):LinearLayout{
+        val tile=col().apply{
+            gravity=Gravity.CENTER;setPadding(0,dp(5),0,dp(4));contentDescription=caption;isClickable=true;isFocusable=true
+            addView(IconView(name),LinearLayout.LayoutParams(dp(25),dp(25)))
+            addView(label(caption).apply{textSize=11f;gravity=Gravity.CENTER;setPadding(0,dp(3),0,0)})
+            setOnClickListener{selectMode(id)}
+        }
+        toolTiles[id]=tile;return tile
+    }
+    private fun refreshTools(){
+        toolTiles.forEach{(id,t)->
+            val selected=id==mode
+            t.background=if(selected)shape(Color.rgb(48,38,77),13) else null
+            (t.getChildAt(0) as IconView).tint=if(selected)purple else subtle
+            (t.getChildAt(1) as TextView).setTextColor(if(selected)foreground else subtle)
+        }
+    }
     override fun onCreate(state:Bundle?){
         super.onCreate(state);PDFBoxResourceLoader.init(applicationContext)
         window.statusBarColor=dark;window.navigationBarColor=dark
-        val root=col().apply{setBackgroundColor(dark);setPadding(dp(8),dp(5),dp(8),dp(5))}
-        val bar=row();bar.addView(label("Genesis PDF").apply{textSize=19f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
-        add(bar,"Otevřít"){pick()};add(bar,"Uložit"){if(doc!=null)saveAs()};root.addView(bar)
-        toolsBar=row();add(toolsBar,"Prohlížet"){selectMode("view")};add(toolsBar,"✎ Podpis"){selectMode("sign")};add(toolsBar,"T +"){selectMode("add")};add(toolsBar,"Upravit"){selectMode("edit")};add(toolsBar,"Guma"){selectMode("erase")};add(toolsBar,"↶"){history(undo,redo)};add(toolsBar,"↷"){history(redo,undo)};add(toolsBar,"Otočit"){rotateScreen()};strip(root,toolsBar)
-        info=label("Otevřete PDF").apply{gravity=Gravity.CENTER;setPadding(dp(4),dp(6),dp(4),dp(6))};root.addView(info)
-        canvasView=PageView();root.addView(canvasView,LinearLayout.LayoutParams(-1,0,1f))
-        panel=col().apply{visibility=View.GONE;setPadding(dp(7),dp(5),dp(7),dp(5))};root.addView(panel)
-        val nav=row();add(nav,"◀"){show(page-1)};nav.addView(label("Stránky").apply{gravity=Gravity.CENTER},LinearLayout.LayoutParams(0,-2,1f));add(nav,"▶"){show(page+1)};root.addView(nav)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val root=col().apply{setBackgroundColor(dark);setPadding(dp(12),dp(5),dp(12),dp(5))}
+        val bar=row().apply{setPadding(0,dp(5),0,dp(9))}
+        val brand=col()
+        brand.addView(label("Genesis PDF").apply{textSize=19f;setTypeface(null,Typeface.BOLD)})
+        documentTitle=small(docName).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END}
+        brand.addView(documentTitle);bar.addView(brand,LinearLayout.LayoutParams(0,-2,1f))
+        putIcon(bar,"folder","Otevřít PDF"){pick()}
+        putIcon(bar,"save","Uložit PDF"){if(doc!=null)saveAs() else toast("Nejdříve otevřete PDF")}
+        putIcon(bar,"more","Další možnosti"){vMenu(bar.getChildAt(bar.childCount-1))}
+        root.addView(bar)
+        toolsBar=row().apply{background=shape(surface,17);setPadding(dp(5),dp(5),dp(5),dp(5))}
+        listOf(Triple("view","hand","Číst"),Triple("sign","pen","Podpis"),Triple("add","text","Přidat"),Triple("edit","edit","Upravit"),Triple("erase","erase","Guma")).forEach{(id,n,t)->
+            toolsBar.addView(tool(id,n,t),LinearLayout.LayoutParams(0,dp(57),1f).apply{setMargins(dp(2),0,dp(2),0)})
+        }
+        root.addView(toolsBar);refreshTools()
+        info=small("Otevřete PDF").apply{gravity=Gravity.CENTER;setPadding(dp(4),dp(9),dp(4),dp(8))};root.addView(info)
+        val stage=FrameLayout(this).apply{setBackgroundColor(Color.rgb(32,31,43));clipToOutline=true;background=shape(Color.rgb(32,31,43),14)}
+        canvasView=PageView();stage.addView(canvasView,FrameLayout.LayoutParams(-1,-1))
+        empty=col().apply{gravity=Gravity.CENTER;setPadding(dp(24),dp(20),dp(24),dp(20))
+            addView(IconView("file").apply{tint=purple},LinearLayout.LayoutParams(dp(62),dp(62)))
+            addView(label("Váš dokument").apply{textSize=22f;setTypeface(null,Typeface.BOLD);gravity=Gravity.CENTER;setPadding(0,dp(14),0,dp(4))})
+            addView(small("Otevřete PDF a začněte upravovat.").apply{gravity=Gravity.CENTER;setPadding(0,0,0,dp(16))})
+            addView(primary("Otevřít PDF"){pick()},LinearLayout.LayoutParams(dp(180),dp(48)))
+        }
+        stage.addView(empty,FrameLayout.LayoutParams(-1,-1));root.addView(stage,LinearLayout.LayoutParams(-1,0,1f))
+        panel=col().apply{visibility=View.GONE;setPadding(dp(12),dp(12),dp(12),dp(10));background=shape(surface,18)}
+        root.addView(panel,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
+        navigation=row().apply{gravity=Gravity.CENTER;setPadding(0,dp(7),0,0)}
+        putIcon(navigation,"undo","Vrátit změnu"){history(undo,redo)}
+        putIcon(navigation,"redo","Opakovat změnu"){history(redo,undo)}
+        navigation.addView(View(this),LinearLayout.LayoutParams(0,1,1f))
+        putIcon(navigation,"left","Předchozí stránka"){show(page-1)}
+        pageCount=small("—").apply{gravity=Gravity.CENTER;setPadding(dp(8),0,dp(8),0)}
+        navigation.addView(pageCount)
+        putIcon(navigation,"right","Další stránka"){show(page+1)}
+        root.addView(navigation)
         setContentView(root)
-        if(android.os.Build.VERSION.SDK_INT>=35) root.setOnApplyWindowInsetsListener { v, insets -> val bars=insets.getInsets(WindowInsets.Type.systemBars());v.setPadding(dp(8)+bars.left,dp(5)+bars.top,dp(8)+bars.right,dp(5)+bars.bottom);insets }
+        if(android.os.Build.VERSION.SDK_INT>=35) root.setOnApplyWindowInsetsListener { v, insets ->
+            val bars=insets.getInsets(WindowInsets.Type.systemBars());val ime=insets.getInsets(WindowInsets.Type.ime())
+            v.setPadding(dp(12)+bars.left,dp(5)+bars.top,dp(12)+bars.right,dp(5)+max(bars.bottom,ime.bottom));insets
+        }
+    }
+    private fun vMenu(anchor:View){
+        PopupMenu(this,anchor).apply{
+            menu.add("Přizpůsobit stránce");menu.add("Otočit obrazovku");menu.add("Otevřít PDF");menu.add("Uložit jako")
+            setOnMenuItemClickListener{item->when(item.title.toString()){
+                "Přizpůsobit stránce"->{canvasView.resetZoom();canvasView.invalidate()}
+                "Otočit obrazovku"->rotateScreen()
+                "Otevřít PDF"->pick()
+                "Uložit jako"->if(doc!=null)saveAs()
+            };true};show()
+        }
+    }
+    private inner class IconView(private val name:String):View(this@MainActivity){
+        var tint:Int=foreground;set(v){field=v;invalidate()}
+        private val pen=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=1.65f;strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND}
+        override fun onDraw(c:Canvas){
+            val side=min(width,height)*.58f;c.save();c.translate((width-side)/2,(height-side)/2);c.scale(side/24,side/24)
+            pen.color=tint;pen.style=Paint.Style.STROKE
+            fun path(vararg xy:Float){val p=Path();p.moveTo(xy[0],xy[1]);for(i in 2 until xy.size step 2)p.lineTo(xy[i],xy[i+1]);c.drawPath(p,pen)}
+            fun box(l:Float,t:Float,r:Float,b:Float){c.drawRoundRect(l,t,r,b,2f,2f,pen)}
+            when(name){
+                "folder"->{path(2f,20f,2f,5f,9f,5f,12f,8f,22f,8f,22f,20f,2f,20f)}
+                "save"->{path(4f,3f,17f,3f,21f,7f,21f,21f,3f,21f,3f,3f,4f,3f);box(7f,13f,17f,21f);path(7f,3f,7f,8f,16f,8f,16f,3f)}
+                "more"->{pen.style=Paint.Style.FILL;for(y in listOf(5f,12f,19f))c.drawCircle(12f,y,1.5f,pen)}
+                "file"->{path(5f,2f,14f,2f,20f,8f,20f,22f,5f,22f,5f,2f);path(14f,2f,14f,8f,20f,8f);path(8f,13f,17f,13f);path(8f,17f,17f,17f)}
+                "hand"->{path(8f,12f,8f,5f,10f,3f,12f,5f,12f,11f,14f,7f,16f,9f,16f,12f,18f,9f,20f,11f,20f,17f,16f,22f,9f,22f,3f,14f,5f,12f,8f,16f)}
+                "pen"->{path(3f,20f,6f,12f,17f,2f,22f,7f,11f,18f,3f,20f);path(14f,5f,19f,10f);path(4f,23f,21f,23f)}
+                "text"->{path(2f,5f,15f,5f);path(8.5f,5f,8.5f,20f);path(5f,20f,12f,20f);path(18f,9f,18f,17f);path(14f,13f,22f,13f)}
+                "edit"->{path(13f,4f,3f,4f,3f,21f,20f,21f,20f,12f);path(7f,16f,8f,11f,18f,1f,22f,5f,12f,15f,7f,16f)}
+                "erase"->{path(3f,11f,13f,2f,22f,11f,12f,21f,7f,21f,2f,16f,3f,11f);path(7f,7f,16f,16f);path(12f,21f,22f,21f)}
+                "undo","redo"->{if(name=="redo"){c.translate(24f,0f);c.scale(-1f,1f)};path(8f,4f,2f,10f,8f,16f);val p=Path();p.moveTo(2f,10f);p.lineTo(15f,10f);p.cubicTo(23f,10f,23f,20f,15f,20f);c.drawPath(p,pen)}
+                "left"->path(15f,5f,8f,12f,15f,19f)
+                "right"->path(9f,5f,16f,12f,9f,19f)
+            }
+            c.restore()
+        }
     }
     private fun rotateScreen(){requestedOrientation=if(resources.configuration.orientation==Configuration.ORIENTATION_LANDSCAPE) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE}
     override fun onConfigurationChanged(c:Configuration){super.onConfigurationChanged(c);canvasView.invalidate();signDialog?.window?.setLayout((resources.displayMetrics.widthPixels*.95).toInt(),WindowManager.LayoutParams.WRAP_CONTENT)}
@@ -101,7 +205,7 @@ class MainActivity : Activity() {
             if(req==100){
                 val file=File.createTempFile("source-",".pdf",cacheDir);contentResolver.openInputStream(uri)!!.use{i->file.outputStream().use{i.copyTo(it)}}
                 val next=PDDocument.load(file);if(next.numberOfPages==0){next.close();error("Prázdný dokument")}
-                doc?.close();doc=next;undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear();page=0;show(0)
+                doc?.close();doc=next;docName=try{contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())it.getString(0) else null}?:"Dokument.pdf"}catch(_:Exception){"Dokument.pdf"};documentTitle.text=docName;empty.visibility=View.GONE;undo.forEach{it.delete()};redo.forEach{it.delete()};undo.clear();redo.clear();page=0;show(0)
             }else if(req==101){
                 val pdf=doc?:return;val out=File(cacheDir,"export.pdf");pdf.save(out);contentResolver.openOutputStream(uri,"wt")!!.use{o->out.inputStream().use{it.copyTo(o)}};out.delete();toast("PDF uloženo")
             }
@@ -114,8 +218,15 @@ class MainActivity : Activity() {
         catch(e:Exception){doc?.close();doc=PDDocument.load(old);old.delete();show(page);toast(e.localizedMessage?:"Úprava selhala")}
     }
     private fun history(from:MutableList<File>,to:MutableList<File>){if(from.isEmpty()||doc==null)return;try{val current=snapshot();val prior=from.removeAt(from.lastIndex);val restored=PDDocument.load(prior);doc?.close();doc=restored;to.add(current);prior.delete();show(page.coerceAtMost(restored.numberOfPages-1))}catch(e:Exception){toast("Změnu nelze obnovit")}}
-    private fun updateInfo(){info.text=if(doc==null)"Otevřete PDF" else "${page+1} / ${doc!!.numberOfPages}   •   "+when(mode){"sign"->"Klepněte na podpisovou linku";"add"->"Klepněte na místo pro text";"edit"->"Klepněte na původní text";"erase"->"Klepněte na text k odstranění";else->"Prohlížení · přiblížení dvěma prsty"}}
-    private fun resetSelection(){region=null;signature=null;panel.removeAllViews();panel.visibility=View.GONE;canvasView.invalidate()}
+    private fun updateInfo(){
+        pageCount.text=if(doc==null)"—" else "${page+1} / ${doc!!.numberOfPages}"
+        info.text=if(doc==null)"Otevřete PDF" else when(mode){"sign"->"Klepněte na místo podpisu";"add"->"Klepněte na místo pro text";"edit"->"Klepněte na text, který chcete upravit";"erase"->"Klepněte na text k odstranění";else->"Dvěma prsty přiblížíte dokument"}
+        refreshTools()
+    }
+    private fun hideKeyboard(){
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(panel.windowToken,0)
+    }
+    private fun resetSelection(){region=null;signature=null;textSelection=null;if(panel.isShown)hideKeyboard();panel.removeAllViews();panel.visibility=View.GONE;navigation.visibility=View.VISIBLE;canvasView.invalidate()}
     private fun selectMode(m:String){mode=m;resetSelection();updateInfo()}
     private fun show(index:Int){
         val pdf=doc?:return;if(index !in 0 until pdf.numberOfPages)return
@@ -137,7 +248,7 @@ class MainActivity : Activity() {
             PdfRenderer(ParcelFileDescriptor.open(f,ParcelFileDescriptor.MODE_READ_ONLY)).use{r->r.openPage(index).use{p0->
                 val scale=min(1800f/p0.width,2400f/p0.height).coerceAtMost(2.5f)
                 val b=Bitmap.createBitmap(max(1,(p0.width*scale).toInt()),max(1,(p0.height*scale).toInt()),Bitmap.Config.ARGB_8888)
-                b.eraseColor(Color.WHITE);p0.render(b,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);bmp?.recycle();bmp=b
+                b.eraseColor(Color.WHITE);p0.render(b,null,Matrix().apply{setScale(b.width.toFloat()/p0.width,b.height.toFloat()/p0.height)},PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);bmp?.recycle();bmp=b
             }}
             updateInfo();canvasView.invalidate()
         }catch(e:Exception){toast("Zobrazení selhalo: "+e.localizedMessage)}
@@ -174,8 +285,10 @@ class MainActivity : Activity() {
         region=RectF(left,max(0f,baseline-45f),right,baseline);signature=null;showSelection()
     }
     private fun showSelection(){
-        panel.removeAllViews();panel.visibility=View.VISIBLE;panel.addView(label(if(detected)"Rozpoznaná podpisová oblast" else "Přesuňte oblast na zvolené místo"))
-        val r=row();add(r,"✎ Podepsat"){chooseOrDraw()};add(r,"Zrušit"){resetSelection()};panel.addView(r);canvasView.invalidate()
+        panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
+        panel.addView(label("Umístění podpisu").apply{textSize=18f;setTypeface(null,Typeface.BOLD)})
+        panel.addView(small(if(detected)"Podpisová linka nalezena." else "Přesuňte oblast na zvolené místo."))
+        val r=row();weighted(r,button("Zrušit"){resetSelection()});weighted(r,primary("Podepsat"){chooseOrDraw()});panel.addView(r);canvasView.invalidate()
     }
     private fun chooseOrDraw(){
         val saved=try{loadSignature()}catch(_:Exception){null}
@@ -183,17 +296,19 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Vložit podpis").setItems(arrayOf("Nový podpis","Použít uložený podpis","Smazat uložený podpis")){_,i->when(i){0->drawSignature();1->setSignature(saved);2->{File(noBackupFilesDir,"signature.enc").delete();toast("Podpis odstraněn");drawSignature()}}}.show()
     }
     private fun drawSignature(){
-        val layout=col();layout.setPadding(dp(12),dp(8),dp(12),dp(8))
-        val pad=SignaturePad();layout.addView(pad,LinearLayout.LayoutParams(-1,dp(170)))
-        val r=row();add(r,"Smazat"){pad.strokes.clear();pad.invalidate()};add(r,"Otočit"){rotateScreen()};layout.addView(r)
-        val save=CheckBox(this).apply{text="Uložit podpis pouze v tomto telefonu";isChecked=false};layout.addView(save)
-        val d=AlertDialog.Builder(this).setTitle("Vytvořit podpis").setView(layout).setNegativeButton("Zrušit",null).setPositiveButton("Potvrdit",null).create()
-        signDialog=d;d.setOnDismissListener{signDialog=null;requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED}
-        d.show();d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
-            val points=pad.strokes.filter{it.size>=2}.map{it.toList()};if(points.isEmpty()){toast("Nejdříve nakreslete podpis");return@setOnClickListener}
+        val layout=col().apply{background=shape(surface,24);setPadding(dp(18),dp(16),dp(18),dp(16))}
+        val title=row();title.addView(label("Váš podpis").apply{textSize=22f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f));add(title,"Otočit"){rotateScreen()};layout.addView(title)
+        layout.addView(small("Podepište se prstem do bílé plochy.").apply{setPadding(0,0,0,dp(12))})
+        val pad=SignaturePad().apply{background=shape(Color.WHITE,12);clipToOutline=true};layout.addView(pad,LinearLayout.LayoutParams(-1,dp(160)))
+        val save=CheckBox(this).apply{text="Uložit podpis do telefonu";setTextColor(foreground);buttonTintList=android.content.res.ColorStateList.valueOf(purple);isChecked=false};layout.addView(save)
+        val d=android.app.Dialog(this);d.setContentView(layout);d.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        val r=row();weighted(r,button("Smazat"){pad.strokes.clear();pad.invalidate()});weighted(r,primary("Potvrdit"){
+            val points=pad.strokes.filter{it.size>=2}.map{it.toList()};if(points.isEmpty()){toast("Nejdříve nakreslete podpis");return@primary}
             val norm=normalize(points);if(save.isChecked){try{saveSignature(norm)}catch(e:Exception){toast("Podpis nelze bezpečně uložit")}}
             setSignature(norm);d.dismiss()
-        }
+        });layout.addView(r)
+        signDialog=d;d.setOnDismissListener{signDialog=null;requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED}
+        d.show();d.window?.setLayout((resources.displayMetrics.widthPixels*.94).toInt(),WindowManager.LayoutParams.WRAP_CONTENT)
     }
     private fun normalize(strokes:List<List<PointF>>):List<List<PointF>>{
         val flat=strokes.flatten();val x=flat.minOf{it.x};val y=flat.minOf{it.y};val w=(flat.maxOf{it.x}-x).coerceAtLeast(.001f);val h=(flat.maxOf{it.y}-y).coerceAtLeast(.001f)
@@ -209,10 +324,19 @@ class MainActivity : Activity() {
         return RectF(r.left,baseline-offset-w/signRatio,r.left+w,baseline-offset)
     }
     private fun showAdjust(){
-        panel.removeAllViews();panel.visibility=View.VISIBLE
-        val r=row();add(r,"Vložit"){applySignature()};add(r,"Zrušit"){resetSelection()};add(r,"Černá"){ink=Color.BLACK;canvasView.invalidate()};add(r,"Modrá"){ink=Color.rgb(29,48,105);canvasView.invalidate()};panel.addView(r)
-        fun seek(name:String,max:Int,progress:Int,callback:(Int)->Unit){val l=label(name);panel.addView(l);panel.addView(SeekBar(this).apply{this.max=max;this.progress=progress;setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{override fun onProgressChanged(s:SeekBar?,p:Int,from:Boolean){callback(p);canvasView.invalidate()};override fun onStartTrackingTouch(s:SeekBar?){};override fun onStopTrackingTouch(s:SeekBar?){} })})}
-        seek("Velikost podpisu",160,80){signSize=it+20};seek("Odsazení od linky",14,offset.toInt()){offset=it.toFloat()};canvasView.invalidate()
+        panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
+        val header=row();header.addView(label("Upravit podpis").apply{textSize=18f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
+        listOf(Color.BLACK,Color.rgb(29,48,105)).forEach{color->
+            val swatch=View(this).apply{background=shape(color,20,purple);contentDescription=if(color==Color.BLACK)"Černý podpis" else "Modrý podpis";setOnClickListener{ink=color;canvasView.invalidate()}}
+            header.addView(swatch,LinearLayout.LayoutParams(dp(32),dp(32)).apply{setMargins(dp(8),0,0,0)})
+        };panel.addView(header)
+        fun seek(name:String,max:Int,progress:Int,display:(Int)->String,callback:(Int)->Unit){
+            val r=row();r.addView(small(name),LinearLayout.LayoutParams(0,-2,1f));val value=label(display(progress));r.addView(value);panel.addView(r)
+            panel.addView(SeekBar(this).apply{this.max=max;this.progress=progress;progressTintList=android.content.res.ColorStateList.valueOf(purple);thumbTintList=android.content.res.ColorStateList.valueOf(purple);setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{override fun onProgressChanged(s:SeekBar?,p:Int,from:Boolean){callback(p);value.text=display(p);canvasView.invalidate()};override fun onStartTrackingTouch(s:SeekBar?){};override fun onStopTrackingTouch(s:SeekBar?){} })})
+        }
+        seek("Velikost podpisu",160,80,{ "${it+20} %" }){signSize=it+20}
+        seek("Odsazení od linky",14,offset.toInt(),{String.format(java.util.Locale.forLanguageTag("cs-CZ"),"%.1f mm",it*25.4/72)}){offset=it.toFloat()}
+        val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary("Vložit"){applySignature()});panel.addView(actions);canvasView.invalidate()
     }
     private fun applySignature(){
         val s=signature?:return;val r=signRect();if(r.width()<1f){toast("Není dost prostoru");return}
@@ -226,12 +350,28 @@ class MainActivity : Activity() {
         }
     }
     private fun textAt(x:Float,y:Float):Entry?=entries.filter{x>=it.x-8&&x<=it.x+it.w+8&&y>=it.y-it.h-8&&y<=it.y+8}.minByOrNull{abs(it.y-y)}
+    private fun textSheet(title:String,initial:String,rect:RectF,confirm:String,onConfirm:(String)->Unit){
+        textSelection=rect;region=null;signature=null
+        panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
+        val titleRow=row();titleRow.addView(label(title).apply{textSize=19f;setTypeface(null,Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
+        panel.addView(titleRow)
+        val input=EditText(this).apply{
+            hint="Zadejte text";setText(initial);setSelection(text.length);setTextColor(foreground);setHintTextColor(subtle);textSize=16f
+            background=shape(dark,12,Color.rgb(81,69,117));setPadding(dp(12),dp(10),dp(12),dp(10));setMinLines(2);maxLines=3
+            inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            gravity=Gravity.TOP or Gravity.START
+        }
+        panel.addView(input,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(9);bottomMargin=dp(3)})
+        val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary(confirm){
+            val value=input.text.toString().replace('\n',' ');hideKeyboard();onConfirm(value)
+        });panel.addView(actions);canvasView.invalidate()
+        input.requestFocus();input.post{(getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(input,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)}
+    }
     private fun addText(x:Float,y:Float){
         val near=entries.filter{abs(it.y-y)<12}.minByOrNull{abs(it.y-y)}
         val targetY=near?.y?:y;val size=near?.size?.coerceIn(7f,30f)?:12f
-        val input=EditText(this).apply{hint="Text";setSingleLine()}
-        AlertDialog.Builder(this).setTitle("Přidat text").setView(input).setNegativeButton("Zrušit",null).setPositiveButton("Vložit"){_,_->
-            val value=input.text.toString();if(value.isBlank())return@setPositiveButton
+        textSheet("Přidat text","",RectF(x,targetY-size,min(pw,x+100f),targetY+3),"Vložit"){value->
+            if(value.isBlank()){resetSelection();return@textSheet}
             editTransaction{
                 val pdf=doc!!;val p=pdf.getPage(page);if(p.rotation%360!=0)error("Přidávání textu na otočené stránce zatím není podporované")
                 val fontFile=File("/system/fonts/Roboto-Regular.ttf");val font=PDType0Font.load(pdf,fontFile)
@@ -239,7 +379,7 @@ class MainActivity : Activity() {
                     cs.beginText();cs.setFont(font,size);cs.setNonStrokingColor(0,0,0);cs.newLineAtOffset(pt.x,pt.y);cs.showText(value);cs.endText()
                 }
             }
-        }.show()
+        }
     }
     private fun decode(font:PDFont,str:COSString):String?=try{
         val input=ByteArrayInputStream(str.bytes);val result=StringBuilder();while(input.available()>0){val code=font.readCode(input);result.append(font.toUnicode(code)?:error("Neznámé kódování"))};result.toString()
@@ -261,9 +401,14 @@ class MainActivity : Activity() {
     }
     private fun editText(x:Float,y:Float,erase:Boolean){
         val entry=textAt(x,y)?:run{toast("Na tomto místě nebyl nalezen upravitelný text");return}
-        if(erase){AlertDialog.Builder(this).setTitle("Odstranit text?").setMessage(entry.text).setNegativeButton("Zrušit",null).setPositiveButton("Odstranit"){_,_->editTransaction{replaceOriginal(entry,"")}}.show();return}
-        val input=EditText(this).apply{setText(entry.text);setSelection(text.length);setSingleLine()}
-        AlertDialog.Builder(this).setTitle("Upravit text").setView(input).setNegativeButton("Zrušit",null).setPositiveButton("Použít"){_,_->editTransaction{replaceOriginal(entry,input.text.toString())}}.show()
+        val rect=RectF(entry.x-2,entry.y-entry.h-3,entry.x+entry.w+2,entry.y+3)
+        if(erase){
+            textSelection=rect;panel.removeAllViews();panel.visibility=View.VISIBLE;navigation.visibility=View.GONE
+            panel.addView(label("Odstranit text?").apply{textSize=19f;setTypeface(null,Typeface.BOLD)})
+            panel.addView(small(entry.text).apply{maxLines=3;setPadding(0,dp(6),0,dp(6))})
+            val actions=row();weighted(actions,button("Zrušit"){resetSelection()});weighted(actions,primary("Odstranit"){editTransaction{replaceOriginal(entry,"")}});panel.addView(actions);canvasView.invalidate();return
+        }
+        textSheet("Upravit text",entry.text,rect,"Použít"){value->editTransaction{replaceOriginal(entry,value)}}
     }
     private fun key():SecretKey{
         val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}
@@ -295,10 +440,14 @@ class MainActivity : Activity() {
         private val bounds=RectF()
         private val scaler=ScaleGestureDetector(this@MainActivity,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){override fun onScale(d:ScaleGestureDetector):Boolean{zoom=(zoom*d.scaleFactor).coerceIn(1f,5f);if(zoom==1f){panX=0f;panY=0f};pinched=true;invalidate();return true}})
         fun resetZoom(){zoom=1f;panX=0f;panY=0f}
-        private fun geometry(){val fit=min(width/pw,height/ph);val w=pw*fit*zoom;val h=ph*fit*zoom;bounds.set((width-w)/2+panX,(height-h)/2+panY,(width+w)/2+panX,(height+h)/2+panY)}
+        private fun geometry(){val fit=min((width-dp(12)).coerceAtLeast(1)/pw,(height-dp(12)).coerceAtLeast(1)/ph);val w=pw*fit*zoom;val h=ph*fit*zoom;panX=panX.coerceIn(-max(0f,(w-width)/2),max(0f,(w-width)/2));panY=panY.coerceIn(-max(0f,(h-height)/2),max(0f,(h-height)/2));bounds.set((width-w)/2+panX,(height-h)/2+panY,(width+w)/2+panX,(height+h)/2+panY)}
         private fun point(x:Float,y:Float)=PointF((x-bounds.left)/bounds.width()*pw,(y-bounds.top)/bounds.height()*ph)
         override fun onDraw(c:Canvas){
             val b=bmp?:return;geometry();paint.style=Paint.Style.FILL;paint.color=Color.WHITE;c.drawBitmap(b,null,bounds,paint)
+            textSelection?.let{q->
+                c.save();c.clipRect(bounds);c.translate(bounds.left,bounds.top);c.scale(bounds.width()/pw,bounds.height()/ph)
+                paint.color=Color.argb(48,149,112,250);paint.style=Paint.Style.FILL;c.drawRect(q,paint);paint.color=accent;paint.style=Paint.Style.STROKE;paint.strokeWidth=1.5f;c.drawRect(q,paint);c.restore()
+            }
             val r=region?:return;c.save();c.clipRect(bounds);c.translate(bounds.left,bounds.top);c.scale(bounds.width()/pw,bounds.height()/ph)
             val s=signature;val box=if(s==null)r else signRect()
             paint.color=Color.argb(45,125,82,220);paint.style=Paint.Style.FILL;c.drawRect(box,paint);paint.color=purple;paint.style=Paint.Style.STROKE;paint.strokeWidth=1.1f;c.drawRect(box,paint)
@@ -318,3 +467,4 @@ class MainActivity : Activity() {
     }
     override fun onDestroy(){doc?.close();bmp?.recycle();undo.forEach{it.delete()};redo.forEach{it.delete()};super.onDestroy()}
 }
+
