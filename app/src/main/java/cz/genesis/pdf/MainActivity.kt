@@ -90,7 +90,7 @@ class MainActivity : Activity() {
     private lateinit var toolsBar:LinearLayout
     private val undo=mutableListOf<File>()
     private val redo=mutableListOf<File>()
-    private data class GlyphRef(val operator:Int,val piece:Int,val start:Int,val end:Int,val bytes:ByteArray,val advance:Float,val font:PDFont,val size:Float,val charSpacing:Float,val wordSpacing:Float)
+    private data class GlyphRef(val operator:Int,val piece:Int,val start:Int,val end:Int,val bytes:ByteArray,val advance:Float,val font:PDFont,val size:Float,val charSpacing:Float,val wordSpacing:Float,val color:Int)
     private data class Entry(val text:String,val x:Float,val y:Float,val w:Float,val h:Float,val size:Float,val fontName:String,val glyphs:List<GlyphRef> = emptyList(),val mapped:Boolean=false)
     private data class TextDraft(var rawX:Float,var rawY:Float,var x:Float,var y:Float,var size:Float=12f,var text:String="",var fontName:String="Roboto",var autoSize:Boolean=true,var snapX:Boolean=false,var snapY:Boolean=false,var lineY:Float?=null)
 
@@ -644,7 +644,7 @@ class MainActivity : Activity() {
                             val size=state.fontSize
                             if(abs(size)>.0001f&&abs(displacement.y)<.001f){
                                 val advance=displacement.x*1000f+spacing*1000f/size
-                                if(advance.isFinite())currentRef=GlyphRef(rootOrdinal,piece,bounds.first,bounds.second,bytes.copyOfRange(bounds.first,bounds.second),advance,font,size,state.characterSpacing,state.wordSpacing)
+                                if(advance.isFinite())currentRef=GlyphRef(rootOrdinal,piece,bounds.first,bounds.second,bytes.copyOfRange(bounds.first,bounds.second),advance,font,size,state.characterSpacing,state.wordSpacing,try{graphicsState.nonStrokingColor.toRGB()}catch(_:Exception){Color.BLACK})
                             }
                         }
                         try{super.showGlyph(matrix,font,code,unicode,displacement)}finally{currentRef=prior}
@@ -994,7 +994,131 @@ class MainActivity : Activity() {
         return advance
     }
     private fun removeOriginal(entry:Entry){rewriteOriginal(entry,null)}
-    private fun replaceOriginal(entry:Entry,value:String){rewriteOriginal(entry,value)}
+    private fun rasterCell(entry:Entry):PdfTableLayout.Cell?{
+        val b=bmp?:return null
+        val sx=b.width/pw;val sy=b.height/ph
+        val cx=(entry.x*sx).roundToInt().coerceIn(0,b.width-1)
+        val cy=((entry.y-entry.h*.5f)*sy).roundToInt().coerceIn(0,b.height-1)
+        fun gray(x:Int,y:Int):Int{
+            val c=b.getPixel(x.coerceIn(0,b.width-1),y.coerceIn(0,b.height-1))
+            return (Color.red(c)+Color.green(c)+Color.blue(c))/3
+        }
+        fun ridge(x:Int,y:Int,horizontal:Boolean):Boolean{
+            val d=if(horizontal)max(3,(sy*1.8f).roundToInt()) else max(3,(sx*1.8f).roundToInt())
+            val center=gray(x,y)
+            val one=if(horizontal)gray(x,y-d) else gray(x-d,y)
+            val two=if(horizontal)gray(x,y+d) else gray(x+d,y)
+            return center+12<max(one,two)&&center<243
+        }
+        fun vertical(x:Int,y1:Int,y2:Int):Boolean{
+            if(y2<=y1)return false
+            return (0..20).count{v->ridge(x,y1+(y2-y1)*v/20,false)}>=17
+        }
+        val half=max(4,(max(3.2f,entry.h*.45f)*sy).roundToInt())
+        val y1=max(0,cy-half);val y2=min(b.height-1,cy+half)
+        val left=(cx downTo max(2,cx-(220*sx).toInt())).firstOrNull{vertical(it,y1,y2)}?:return null
+        val right=(min(b.width-2,cx+(7*sx).toInt())..min(b.width-2,cx+(400*sx).toInt())).firstOrNull{vertical(it,y1,y2)}?:return null
+        if(right-left<12*sx)return null
+        fun horizontal(y:Int):Boolean{
+            val inset=max(2,(sx*1.2f).roundToInt())
+            val a=left+inset;val z=right-inset
+            return z>a&&(0..28).count{ridge(a+(z-a)*it/28,y,true)}>=24
+        }
+        val top=(max(1,cy-2) downTo max(1,cy-(142*sy).toInt())).firstOrNull{horizontal(it)}?:return null
+        val bottom=(min(b.height-2,cy+2)..min(b.height-2,cy+(142*sy).toInt())).firstOrNull{horizontal(it)}?:return null
+        if(bottom-top<6*sy)return null
+        if(!vertical(left,top+2,bottom-2)||!vertical(right,top+2,bottom-2))return null
+        return PdfTableLayout.Cell(left/sx,top/sy,right/sx,bottom/sy)
+    }
+    private fun hasBottomSpace(extra:Float):Boolean{
+        val b=bmp?:return false
+        if(extra<=0f)return true
+        if(extra+4f>=ph)return false
+        val top=((ph-extra-3f)*b.height/ph).toInt().coerceIn(0,b.height-1)
+        val count=b.height-top
+        val pixels=IntArray(b.width*count)
+        b.getPixels(pixels,0,b.width,0,top,b.width,count)
+        // Do not move content outside the page; a colored or occupied footer also prevents expansion.
+        return pixels.all{Color.red(it)>=244&&Color.green(it)>=244&&Color.blue(it)>=244}
+    }
+    private fun wrapCellText(value:String,maxWidth:Float,measure:(String)->Float):List<String>{
+        val lines=mutableListOf<String>();var line=""
+        fun flush(){if(line.isNotEmpty()){lines.add(line);line=""}}
+        for(word in value.trim().split(Regex("\s+")).filter{it.isNotEmpty()}){
+            val next=if(line.isEmpty())word else "$line $word"
+            if(measure(next)<=maxWidth){line=next;continue}
+            flush()
+            if(measure(word)<=maxWidth){line=word;continue}
+            // A long unbroken word can wrap between Unicode code points, without breaking surrogates.
+            var i=0
+            while(i<word.length){
+                val cp=word.codePointAt(i);val c=String(Character.toChars(cp));i+=Character.charCount(cp)
+                if(measure(c)>maxWidth)error("Písmo je příliš široké pro tuto buňku.")
+                if(line.isNotEmpty()&&measure(line+c)>maxWidth)flush()
+                line+=c
+            }
+        }
+        flush()
+        return lines
+    }
+    private fun replaceOriginal(entry:Entry,value:String){
+        val pdf=doc?:return;val p=pdf.getPage(page)
+        if(readOnly||!pdf.currentAccessPermission.canModify()||pdf.signatureDictionaries.isNotEmpty())
+            error("Dokument nedovoluje změny obsahu.")
+        if(!entry.mapped||entry.glyphs.isEmpty()||value.isBlank()||p.rotation%360!=0){rewriteOriginal(entry,value);return}
+        if(value==entry.text)return
+        val centerY=entry.y-entry.h*.5f
+        val vector=try{PdfTableLayout(p).cellAt(entry.x,centerY)}catch(_:Exception){null}
+        val cell=vector?:rasterCell(entry)
+        if(cell==null){rewriteOriginal(entry,value);return}
+        val right=cell.right-2.5f
+        val width=right-entry.x
+        if(width<5f)error("V buňce není dost místa pro text.")
+        val first=entry.glyphs.first()
+        val size=entry.size.coerceAtLeast(1f)
+        var font=first.font
+        try{font.encode(value);font.getStringWidth(value)}catch(_:Exception){font=embeddedFont(pdf,entry.fontName,false);font.encode(value)}
+        fun measure(t:String)=font.getStringWidth(t)*size/1000f
+        val oldWidth=try{first.font.getStringWidth(entry.text)*size/1000f}catch(_:Exception){entry.w}
+        val ratio=if(oldWidth>1f)(entry.w/oldWidth).coerceIn(1f,2f) else 1f
+        if(font===first.font&&measure(value)*ratio<=width){
+            rewriteOriginal(entry,value);return
+        }
+        if(entry.x+entry.w>cell.right+3f&&entry.glyphs.map{it.operator}.distinct().size>1)
+            error("Výběr zasahuje do sousední buňky. Vyberte pouze text jedné buňky.")
+        val lines=wrapCellText(value,width,::measure)
+        if(lines.isEmpty()){rewriteOriginal(entry,"");return}
+        val leading=max(size*1.26f,entry.h+2f)
+        val finalBaseline=entry.y+(lines.size-1)*leading
+        val bottom=finalBaseline+size*.26f+2.5f
+        val growth=ceil(max(0f,bottom-cell.bottom))
+        if(entries.any{e->e!==entry&&e.x<cell.right-1f&&e.x+e.w>entry.x+1f&&
+            e.x>=cell.left-1f&&e.y>cell.top&&e.y<cell.bottom+.5f&&
+            e.y+e.size*.25f>=entry.y-entry.h-1f&&e.y-e.h<=bottom})
+            error("V buňce je další text. Vyberte celý textový blok nebo kratší text.")
+        if(growth>0f){
+            if(vector==null)error("Hranice buňky jsou viditelné, ale tabulka není tvořena podporovanými čarami PDF. Zkuste kratší text.")
+            if(!hasBottomSpace(growth))error("Pod tabulkou není dost místa na této stránce. Zkuste kratší text.")
+        }
+        // Remove the exact source glyphs, then write editable text; no image overlay or hidden original text.
+        // Removal replaces each Tj/TJ by one TJ, keeping operator ordinals stable for native row movement.
+        rewriteOriginal(entry,null)
+        if(growth>0f){
+            val spans=entries.flatMap{e->e.glyphs.map{g->PdfTableLayout.TextSpan(g.operator,e.y-e.h,e.y,e.y+e.size*.24f)}}.distinct()
+            PdfTableLayout(p).grow(pdf,cell.bottom,growth,spans)
+            val updated=PdfTableLayout(p).cellAt(entry.x,centerY)?:error("Hranice tabulky po změně nebylo možné ověřit.")
+            if(abs(updated.bottom-(cell.bottom+growth))>2.5f||abs(updated.top-cell.top)>2f||abs(updated.right-cell.right)>2f)
+                error("Zvětšení tabulky se nepodařilo ověřit.")
+        }
+        val color=first.color
+        PDPageContentStream(pdf,p,PDPageContentStream.AppendMode.APPEND,true,true).use{cs->
+            cs.beginText();cs.setFont(font,size);cs.setNonStrokingColor(Color.red(color),Color.green(color),Color.blue(color))
+            val pos=pdfPoint(entry.x,entry.y)
+            cs.newLineAtOffset(pos.x,pos.y)
+            for((i,line) in lines.withIndex()){if(i>0)cs.newLineAtOffset(0f,-leading);cs.showText(line)}
+            cs.endText()
+        }
+    }
     private fun rewriteOriginal(entry:Entry,replacement:String?){
         val pdf=doc!!
         if(readOnly||!pdf.currentAccessPermission.canModify()||pdf.signatureDictionaries.isNotEmpty())
