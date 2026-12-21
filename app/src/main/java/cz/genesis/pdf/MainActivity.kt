@@ -1044,7 +1044,7 @@ class MainActivity : Activity() {
     private fun wrapCellText(value:String,maxWidth:Float,measure:(String)->Float):List<String>{
         val lines=mutableListOf<String>();var line=""
         fun flush(){if(line.isNotEmpty()){lines.add(line);line=""}}
-        for(word in value.trim().split(Regex("\s+")).filter{it.isNotEmpty()}){
+        for(word in value.trim().split(Regex("\\s+")).filter{it.isNotEmpty()}){
             val next=if(line.isEmpty())word else "$line $word"
             if(measure(next)<=maxWidth){line=next;continue}
             flush()
