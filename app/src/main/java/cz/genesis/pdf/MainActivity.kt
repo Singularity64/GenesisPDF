@@ -90,7 +90,7 @@ class MainActivity : Activity() {
     private lateinit var toolsBar:LinearLayout
     private val undo=mutableListOf<File>()
     private val redo=mutableListOf<File>()
-    private data class GlyphRef(val operator:Int,val piece:Int,val start:Int,val end:Int,val bytes:ByteArray,val advance:Float)
+    private data class GlyphRef(val operator:Int,val piece:Int,val start:Int,val end:Int,val bytes:ByteArray,val advance:Float,val font:PDFont,val size:Float,val charSpacing:Float,val wordSpacing:Float)
     private data class Entry(val text:String,val x:Float,val y:Float,val w:Float,val h:Float,val size:Float,val fontName:String,val glyphs:List<GlyphRef> = emptyList(),val mapped:Boolean=false)
     private data class TextDraft(var rawX:Float,var rawY:Float,var x:Float,var y:Float,var size:Float=12f,var text:String="",var fontName:String="Roboto",var autoSize:Boolean=true,var snapX:Boolean=false,var snapY:Boolean=false,var lineY:Float?=null)
 
@@ -644,7 +644,7 @@ class MainActivity : Activity() {
                             val size=state.fontSize
                             if(abs(size)>.0001f&&abs(displacement.y)<.001f){
                                 val advance=displacement.x*1000f+spacing*1000f/size
-                                if(advance.isFinite())currentRef=GlyphRef(rootOrdinal,piece,bounds.first,bounds.second,bytes.copyOfRange(bounds.first,bounds.second),advance)
+                                if(advance.isFinite())currentRef=GlyphRef(rootOrdinal,piece,bounds.first,bounds.second,bytes.copyOfRange(bounds.first,bounds.second),advance,font,size,state.characterSpacing,state.wordSpacing)
                             }
                         }
                         try{super.showGlyph(matrix,font,code,unicode,displacement)}finally{currentRef=prior}
@@ -843,7 +843,7 @@ class MainActivity : Activity() {
         val italic=n.contains("italic")||n.contains("oblique")
         return Typeface.create(family,when{bold&&italic->Typeface.BOLD_ITALIC;bold->Typeface.BOLD;italic->Typeface.ITALIC;else->Typeface.NORMAL})
     }
-    private fun embeddedFont(pdf:PDDocument,name:String):PDFont{
+    private fun embeddedFont(pdf:PDDocument,name:String,subset:Boolean=true):PDFont{
         val n=name.lowercase(java.util.Locale.ROOT)
         val bold=n.contains("bold")||n.contains("black")||n.contains("demi")
         val italic=n.contains("italic")||n.contains("oblique")
@@ -854,7 +854,7 @@ class MainActivity : Activity() {
             else->listOf("Roboto-$suffix.ttf","Roboto-Regular.ttf")
         }+listOf("Roboto-Regular.ttf","NotoSans-Regular.ttf")
         val file=candidates.map{File("/system/fonts",it)}.firstOrNull{it.isFile}?:error("V zařízení nebylo nalezeno podporované písmo")
-        return PDType0Font.load(pdf,file)
+        return if(subset)PDType0Font.load(pdf,file) else file.inputStream().use{PDType0Font.load(pdf,it,false)}
     }
     private fun draftBounds(d:TextDraft):RectF{
         val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=d.size;typeface=draftTypeface(d.fontName)}
@@ -977,59 +977,96 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun decode(font:PDFont,str:COSString):String?=try{
-        val input=ByteArrayInputStream(str.bytes);val result=StringBuilder();while(input.available()>0){val code=font.readCode(input);result.append(font.toUnicode(code)?:error("Neznámé kódování"))};result.toString()
-    }catch(_:Exception){null}
-    private fun removeOriginal(entry:Entry){
-        // Use the glyph-to-content mapping from the displayed page. Never guess based on matching text elsewhere.
+    private fun encodedAdvance(ref:GlyphRef,font:PDFont,bytes:ByteArray):Float{
+        val input=ByteArrayInputStream(bytes)
+        var advance=0f
+        while(input.available()>0){
+            val before=input.available()
+            val code=font.readCode(input)
+            val count=before-input.available()
+            if(count<=0)error("Neplatné kódování nového textu.")
+            val displacement=font.getDisplacement(code)
+            if(abs(displacement.y)>.001f)error("Svislý text zatím není podporovaný.")
+            val space=if(count==1&&code==32)ref.wordSpacing else 0f
+            advance+=displacement.x*1000f+(ref.charSpacing+space)*1000f/ref.size
+        }
+        if(!advance.isFinite())error("Neplatná šířka textu.")
+        return advance
+    }
+    private fun removeOriginal(entry:Entry){rewriteOriginal(entry,null)}
+    private fun replaceOriginal(entry:Entry,value:String){rewriteOriginal(entry,value)}
+    private fun rewriteOriginal(entry:Entry,replacement:String?){
+        val pdf=doc!!
+        if(readOnly||!pdf.currentAccessPermission.canModify()||pdf.signatureDictionaries.isNotEmpty())
+            error("Dokument nedovoluje změny obsahu.")
+        // The visual selection already maps each glyph to its exact source operator and byte range.
         if(!entry.mapped||entry.glyphs.isEmpty())error("Tento text je uvnitř obrázku, formuláře nebo nepodporované vrstvy.")
-        val pdf=doc!!;val p=pdf.getPage(page)
-        val parser=PDFStreamParser(p);parser.parse();val tokens=parser.tokens.toMutableList()
-        val byOperator=entry.glyphs.distinctBy{Triple(it.operator,it.piece,it.start)}.groupBy{it.operator}
-        var ordinal=-1;var applied=0
+        val p=pdf.getPage(page)
+        if(p.rotation%360!=0)error("Úprava textu na otočené stránce zatím není podporovaná.")
+        val selected=entry.glyphs.distinctBy{Triple(it.operator,it.piece,it.start)}
+        val first=selected.first()
+        val byOperator=selected.groupBy{it.operator}
+        val value=replacement.orEmpty()
+        var newFont=first.font
+        val newBytes=if(value.isEmpty())byteArrayOf() else try{newFont.encode(value)}
+            catch(_:IllegalArgumentException){newFont=embeddedFont(pdf,entry.fontName,false);newFont.encode(value)}
+            catch(_:IOException){newFont=embeddedFont(pdf,entry.fontName,false);newFont.encode(value)}
+        val newAdvance=if(newBytes.isEmpty())0f else encodedAdvance(first,newFont,newBytes)
+        val changeFont=newBytes.isNotEmpty()&&newFont!==first.font
+        // Font switching occurs only for the inserted text, and restores the original text state.
+        val replacementFontName=if(changeFont)p.resources.add(newFont) else null
+        val originalFontName=if(changeFont)p.resources.add(first.font) else null
+        val parser=PDFStreamParser(p);parser.parse()
+        val tokens=parser.tokens
+        val output=tokens.toMutableList().apply{clear()}
+        var ordinal=-1;var applied=0;var inserted=false
         for(i in tokens.indices){
-            val op=tokens[i] as? Operator?:continue
+            val op=tokens[i] as? Operator
+            if(op==null){output.add(tokens[i]);continue}
             ordinal++
-            val refs=byOperator[ordinal]?:continue
-            if(i<1||op.name !in listOf("Tj","TJ"))error("Změnil se zdrojový text. Vyberte jej znovu.")
+            val refs=byOperator[ordinal]
+            if(refs==null){output.add(op);continue}
+            if(i<1||output.isEmpty()||op.name !in listOf("Tj","TJ"))error("Změnil se zdrojový text. Vyberte jej znovu.")
             val source=if(op.name=="Tj")COSArray().apply{add(tokens[i-1] as? COSString?:error("Neplatný text"))}
                 else tokens[i-1] as? COSArray?:error("Neplatné textové pole")
-            val result=COSArray();var pieceIndex=-1;var used=0
+            output.removeAt(output.lastIndex)
+            var result=COSArray();var pieceIndex=-1;var used=0
+            fun flush(){
+                if(result.size()>0){output.add(result);output.add(Operator.getOperator("TJ"));result=COSArray()}
+            }
             for(j in 0 until source.size()){
                 val item=source.getObject(j)
                 if(item !is COSString){result.add(item);continue}
                 pieceIndex++
-                val selected=refs.filter{it.piece==pieceIndex}.sortedBy{it.start}
-                if(selected.isEmpty()){result.add(item);continue}
+                val inPiece=refs.filter{it.piece==pieceIndex}.sortedBy{it.start}
+                if(inPiece.isEmpty()){result.add(item);continue}
                 val bytes=item.bytes;var cursor=0
-                for(g in selected){
-                    if(g.start<cursor||g.end<=g.start||g.end>bytes.size||!bytes.copyOfRange(g.start,g.end).contentEquals(g.bytes))error("Text se od výběru změnil.")
+                for(g in inPiece){
+                    if(g.start<cursor||g.end<=g.start||g.end>bytes.size||!bytes.copyOfRange(g.start,g.end).contentEquals(g.bytes))
+                        error("Text se od výběru změnil.")
                     if(g.start>cursor)result.add(COSString(bytes.copyOfRange(cursor,g.start)))
-                    // TJ adjustment advances the text matrix without emitting the removed glyph.
+                    if(g===first&&newBytes.isNotEmpty()){
+                        if(changeFont){
+                            flush()
+                            output.add(replacementFontName!!);output.add(COSFloat(first.size));output.add(Operator.getOperator("Tf"))
+                            output.add(COSString(newBytes));output.add(Operator.getOperator("Tj"))
+                            output.add(originalFontName!!);output.add(COSFloat(first.size));output.add(Operator.getOperator("Tf"))
+                        }else result.add(COSString(newBytes))
+                        // Keep the original cursor position so surrounding text does not shift.
+                        result.add(COSFloat(newAdvance));inserted=true
+                    }
                     result.add(COSFloat(-g.advance));cursor=g.end;used++
                 }
                 if(cursor<bytes.size)result.add(COSString(bytes.copyOfRange(cursor,bytes.size)))
             }
             if(used!=refs.size)error("Zvolený text se nepodařilo kompletně najít.")
-            tokens[i-1]=result;tokens[i]=Operator.getOperator("TJ");applied++
+            flush();applied++
         }
-        if(applied!=byOperator.size)error("Nebylo možné odstranit všechny vybrané části textu.")
-        val stream=PDStream(pdf);stream.createOutputStream(COSName.FLATE_DECODE).use{ContentStreamWriter(it).writeTokens(tokens)};p.setContents(stream)
-    }
-    private fun replaceOriginal(entry:Entry,value:String){
-        val pdf=doc!!;val p=pdf.getPage(page);val parser=PDFStreamParser(p);parser.parse();val tokens=parser.tokens.toMutableList()
-        var font:PDFont?=null;val matches=mutableListOf<Triple<Int,COSString,PDFont>>()
-        // Only direct, unambiguous single Tj runs: avoid unsafe guesses for complex text.
-        for(i in tokens.indices){val op=tokens[i] as? Operator?:continue
-            if(op.name=="Tf"&&i>=2){val n=tokens[i-2] as? COSName;font=if(n==null)null else p.resources.getFont(n)}
-            if(op.name=="Tj"&&i>=1){val f=font?:continue;val str=tokens[i-1] as? COSString?:continue;if(decode(f,str)?.trim()==entry.text)matches.add(Triple(i,str,f))}
-        }
-        if(matches.size!=1)error("Tento text je složený nebo nejednoznačný. Bezpečná editace zatím není možná.")
-        val (i,old,f)=matches.single();if(f.isVertical)error("Svislý text zatím není podporovaný")
-        val advance=f.getStringWidth(decode(f,old)!!);val newBytes=if(value.isEmpty())byteArrayOf() else f.encode(value)
-        val newAdvance=if(value.isEmpty())0f else f.getStringWidth(value)
-        val arr=COSArray();if(newBytes.isNotEmpty())arr.add(COSString(newBytes));arr.add(COSFloat(newAdvance-advance));tokens[i-1]=arr;tokens[i]=Operator.getOperator("TJ")
-        val stream=PDStream(pdf);stream.createOutputStream(COSName.FLATE_DECODE).use{ContentStreamWriter(it).writeTokens(tokens)};p.setContents(stream)
+        if(applied!=byOperator.size||(newBytes.isNotEmpty()&&!inserted))
+            error("Nebylo možné upravit všechny vybrané části textu.")
+        val stream=PDStream(pdf)
+        stream.createOutputStream(COSName.FLATE_DECODE).use{ContentStreamWriter(it).writeTokens(output)}
+        p.setContents(stream)
     }
     private fun editText(x:Float,y:Float,erase:Boolean){
         val entry=textAt(x,y)?:run{toast("Na tomto místě nebyl nalezen upravitelný text");return}
